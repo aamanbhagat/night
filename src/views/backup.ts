@@ -1,0 +1,31 @@
+import { t } from "../i18n";
+
+export function renderBackup(): string {
+  return `
+    <p class="kicker">// backup</p>
+    <h1>${t("backupTitle")}</h1>
+    <p class="sub">${t("backupSub")}</p>
+    <div class="actions">
+      <button class="hotbtn" type="button" data-export>${t("exportBackup")}</button>
+    </div>
+    <form class="form" data-import>
+      <label>import bundle<input name="file" type="file" accept="application/json,.json" required></label>
+      <p class="hint">Import replaces the shelves, progress, files, plan, and log in this browser.</p>
+      <div class="actions"><button class="ghost" type="submit">${t("importBackup")}</button></div>
+    </form>
+    <p class="muted" data-backup-msg></p>
+    <section class="block">
+      <p class="k">// lesson files</p>
+      <h2>Drop a lesson onto a topic</h2>
+      <form class="form" data-shelf-import>
+        <label>subject<input name="subject" placeholder="maths" required></label>
+        <label>chapter<input name="chapter" placeholder="§1 Arithmetic and number sense" required></label>
+        <label>topic<input name="topic" placeholder="topic title" required></label>
+        <label>English, Hinglish, or shelf JSON<input name="files" type="file" accept=".md,.json,text/markdown,application/json" multiple required></label>
+        <div class="drop" data-shelf-drop>Drop the files here, or choose them above.</div>
+        <div class="actions"><button class="hotbtn" type="submit">Save onto the topic</button></div>
+      </form>
+      <p class="muted" data-shelf-msg></p>
+    </section>
+  `;
+}

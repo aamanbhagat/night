@@ -1,0 +1,5 @@
+{
+  "name": "night-desk",
+  "url": "http://127.0.0.1:5174/mcp",
+  "note": "ChatGPT needs a public HTTPS URL or Secure MCP Tunnel. Start npm run mcp:http, then expose http://127.0.0.1:5174/mcp."
+}

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "night-desk": {
+      "command": "npx",
+      "args": ["tsx", "/Users/aman/study-personal/mcp/server.ts"],
+      "cwd": "/Users/aman/study-personal"
+    }
+  }
+}
