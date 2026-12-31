@@ -1,4 +1,5 @@
 import { langToggleHtml, t } from "./i18n";
+import { getTheme } from "./theme";
 import { formatClock, getTimer } from "./timer";
 
 export type Route =
@@ -8,6 +9,7 @@ export type Route =
   | { name: "item"; id: string }
   | { name: "practice" }
   | { name: "review" }
+  | { name: "cloze" }
   | { name: "quiz"; scope: string }
   | { name: "exam"; chapterId: string }
   | { name: "today" }
@@ -18,7 +20,10 @@ export type Route =
   | { name: "play" }
   | { name: "search" }
   | { name: "backup" }
-  | { name: "generate" };
+  | { name: "generate" }
+  | { name: "stats" }
+  | { name: "graph" }
+  | { name: "cheatsheet" };
 
 export function parseHash(path = location.pathname): Route {
   const clean = path.replace(/\/$/, "") || "/";
@@ -34,11 +39,12 @@ function parseParts(parts: string[]): Route {
   if (parts[0] === "s" && parts[1]) return { name: "subject", id: parts[1] };
   if (parts[0] === "item" && parts[1]) return { name: "item", id: parts[1] };
   if (parts[0] === "practice" && parts[1] === "review") return { name: "review" };
+  if (parts[0] === "practice" && parts[1] === "cloze") return { name: "cloze" };
   if (parts[0] === "practice" && parts[1] === "quiz" && parts[2]) {
     return { name: "quiz", scope: parts[2] };
   }
-  if (parts[0] === "practice" && parts[1] === "exam" && parts[2]) {
-    return { name: "exam", chapterId: parts[2] };
+  if (parts[0] === "practice" && parts[1] === "exam") {
+    return { name: "exam", chapterId: parts[2] ?? "builder" };
   }
   if (parts[0] === "today") return { name: "today" };
   if (parts[0] === "practice") return { name: "practice" };
@@ -50,6 +56,9 @@ function parseParts(parts: string[]): Route {
   if (parts[0] === "search") return { name: "search" };
   if (parts[0] === "backup") return { name: "backup" };
   if (parts[0] === "generate") return { name: "generate" };
+  if (parts[0] === "stats") return { name: "stats" };
+  if (parts[0] === "graph") return { name: "graph" };
+  if (parts[0] === "cheatsheet") return { name: "cheatsheet" };
   return { name: "home" };
 }
 
@@ -67,7 +76,7 @@ function navCurrent(route: Route, name: Route["name"] | "study"): string {
       : "";
   }
   if (name === "practice") {
-    return route.name === "practice" || route.name === "review" || route.name === "quiz" || route.name === "exam"
+    return route.name === "practice" || route.name === "review" || route.name === "cloze" || route.name === "quiz" || route.name === "exam"
       ? ' aria-current="page"'
       : "";
   }
@@ -84,7 +93,9 @@ export function crumb(route: Route): string {
       return "study";
     case "practice":
     case "review":
+    case "cloze":
     case "quiz":
+    case "exam":
       return "practice";
     case "revise":
       return "revision";
@@ -92,6 +103,12 @@ export function crumb(route: Route): string {
       return "duck";
     case "generate":
       return "generate";
+    case "stats":
+      return "stats";
+    case "graph":
+      return "graph";
+    case "cheatsheet":
+      return "cheatsheet";
     default:
       return route.name;
   }
@@ -99,20 +116,31 @@ export function crumb(route: Route): string {
 
 export function renderChrome(route: Route, main: string): string {
   const timer = getTimer();
+  const dark = getTheme() === "dark";
   return `
     <div class="page">
+      <div class="conflict-bar" id="conflict-bar" hidden>
+        <span data-conflict-text>Sync conflict detected on some items.</span>
+        <span class="tt-actions">
+          <button type="button" class="mini" data-conflict-local>Keep local</button>
+          <button type="button" class="mini" data-conflict-remote>Use remote</button>
+        </span>
+      </div>
       <header class="top">
         <a class="brand" href="/"><b>night</b><span class="slash"> / ${crumb(route)}</span></a>
         <nav class="menu" aria-label="Main">
           <a href="/"${navCurrent(route, "study")}>${t("study")}</a>
           <a href="/generate"${navCurrent(route, "generate")}>${t("generate")}</a>
           <a href="/practice"${navCurrent(route, "practice")}>${t("accuracy")}</a>
+          <a href="/stats"${navCurrent(route, "stats")}>stats</a>
           <a href="/plan"${navCurrent(route, "plan")}>${t("timetable")}</a>
           <a href="/revise"${navCurrent(route, "revise")}>${t("revise")}</a>
           <a href="/duck"${navCurrent(route, "duck")}>${t("duck")}</a>
           <a href="/play"${navCurrent(route, "play")}>${t("play")}</a>
           <a href="/search"${navCurrent(route, "search")}>${t("search")}</a>
           <a href="/backup"${navCurrent(route, "backup")}>${t("backup")}</a>
+          <button type="button" class="mini" data-open-palette title="Command palette (Cmd/Ctrl+K)">⌘K</button>
+          <button type="button" class="mini" data-theme-toggle aria-pressed="${dark}" title="Toggle dark mode">${dark ? "☀ light" : "☾ dark"}</button>
           ${langToggleHtml()}
           <a class="learn" href="/timer"${navCurrent(route, "timer")}>${t("timer")}</a>
         </nav>
@@ -122,13 +150,16 @@ export function renderChrome(route: Route, main: string): string {
         <span>${t("localOnly")}</span>
         <nav aria-label="Footer">
           <a href="/">${t("desk")}</a>
+          <a href="/stats">stats</a>
+          <a href="/graph">graph</a>
+          <a href="/cheatsheet">cheatsheet</a>
           <a href="/practice">${t("practice")}</a>
           <a href="/play">${t("playground")}</a>
           <a href="/backup">${t("backup")}</a>
         </nav>
       </footer>
       <div class="tickbar${timer.running ? " on" : ""}" id="tickbar">
-        <span>${timer.mode} · ${formatClock(timer.remaining)}</span>
+        <span>${timer.mode}${timer.label ? ` · ${timer.label}` : ""} · ${formatClock(timer.remaining)}</span>
         <button type="button" class="mini" data-timer-jump>${t("openTimer")}</button>
       </div>
     </div>

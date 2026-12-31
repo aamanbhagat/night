@@ -19,7 +19,10 @@ import {
 } from "../src/server/desk-store";
 import type { ItemPayload, ItemType } from "../src/types";
 import { contentBrief, generateWithModel, parseJsonObject, type ContentKind } from "./generate";
+import { handleOAuthRoute, requestOrigin, resolveRemoteConfig, sendUnauthorized, verifyMcpAuth, type RemoteMcpConfig } from "./oauth";
 import { listProjectFiles, projectStatus, readProjectFile, writeProjectFile } from "./project";
+import { registerDeskControlTools } from "./tools";
+import { MCP_SYSTEM_INSTRUCTIONS } from "../src/writing";
 
 function text(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] };
@@ -63,12 +66,12 @@ async function resolveChapter(subject: string, chapter: string) {
   return { subject: subjectRow, chapter: chapterRow };
 }
 
-function createServer(): McpServer {
+function createServer(opts: { allowFileTools?: boolean } = {}): McpServer {
+  const allowFileTools = opts.allowFileTools !== false;
   const server = new McpServer(
     { name: "night-desk", version: "1.0.0" },
     {
-      instructions:
-        "You write study content for the night desk. Always save both English and Hinglish versions onto the website with save_generated_shelf. Write in depth: cover the whole topic and every part of its section so nothing is missing. End each lesson with 5 to 10 problems from easy to super hard, with full solutions. Never paste the lesson, quiz, or explanation into the chat. After saving, reply with one short line naming the subject and chapter, and tell the user to open that chapter on the night site. The language toggle on the site switches the lesson. The site updates itself.",
+      instructions: MCP_SYSTEM_INSTRUCTIONS,
     },
   );
 
@@ -177,11 +180,16 @@ function createServer(): McpServer {
   });
 
   server.registerTool("update_item", {
-    description: "Update an item title, done flag, or body fields.",
+    description: "Update an item title, done flag, order, chapterId, lang, pairKey, or body fields.",
     inputSchema: {
       id: z.string(),
       title: z.string().optional(),
       done: z.boolean().optional(),
+      order: z.number().int().optional(),
+      chapterId: z.string().optional(),
+      lang: z.enum(["en", "hi"]).optional(),
+      pairKey: z.string().optional(),
+      kind: z.enum(["mcq", "short"]).optional(),
       markdown: z.string().optional(),
       detail: z.string().optional(),
       expression: z.string().optional(),
@@ -199,8 +207,12 @@ function createServer(): McpServer {
     const saved = await updateDesk((bundle) => {
       const item = bundle.items.find((row) => row.id === args.id);
       if (!item) throw new Error("Item not found.");
-      if (args.title) item.title = args.title;
+      if (args.title !== undefined) item.title = args.title;
       if (typeof args.done === "boolean") item.done = args.done;
+      if (typeof args.order === "number") item.order = args.order;
+      if (args.chapterId) item.chapterId = args.chapterId;
+      if (args.lang) item.lang = args.lang;
+      if (args.pairKey !== undefined) item.pairKey = args.pairKey;
       item.payload = { ...item.payload, ...payloadFor(item.type, { ...item.payload, ...args }) };
       item.updatedAt = Date.now();
     });
@@ -208,12 +220,15 @@ function createServer(): McpServer {
   });
 
   server.registerTool("delete_item", {
-    description: "Delete one item from the desk.",
+    description: "Delete one item and its associated reviews/marks/stats from the desk.",
     inputSchema: { id: z.string() },
   }, async ({ id }) => {
     const saved = await updateDesk((bundle) => {
       bundle.items = bundle.items.filter((row) => row.id !== id);
       bundle.reviews = bundle.reviews.filter((row) => row.itemId !== id);
+      bundle.marks = (bundle.marks ?? []).filter((row) => row.itemId !== id);
+      bundle.topicReviews = (bundle.topicReviews ?? []).filter((row) => row.itemId !== id);
+      bundle.stats = bundle.stats.filter((row) => row.itemId !== id);
     });
     return text({ revision: saved.revision, deleted: id });
   });
@@ -266,61 +281,104 @@ function createServer(): McpServer {
 
   server.registerTool("add_mistake", {
     description: "Add an open mistake to the error log.",
-    inputSchema: { title: z.string(), note: z.string().optional(), itemId: z.string().optional() },
-  }, async ({ title, note, itemId }) => {
+    inputSchema: {
+      title: z.string(),
+      note: z.string().optional(),
+      itemId: z.string().optional(),
+      given: z.string().optional(),
+      expected: z.string().optional(),
+    },
+  }, async ({ title, note, itemId, given, expected }) => {
+    const id = randomUUID();
     const saved = await updateDesk((bundle) => {
       bundle.mistakes = bundle.mistakes ?? [];
       bundle.mistakes.push({
-        id: crypto.randomUUID(),
+        id,
         itemId: itemId ?? "",
         title,
-        given: "",
-        expected: "",
+        given: given ?? "",
+        expected: expected ?? "",
         note: note ?? "",
         createdAt: Date.now(),
         resolved: false,
       });
     });
-    return text({ revision: saved.revision });
+    return text({ revision: saved.revision, id });
   });
 
   server.registerTool("list_mistakes", {
-    description: "List open mistakes.",
-  }, async () => text(((await readDesk()).bundle.mistakes ?? []).filter((row) => !row.resolved)));
+    description: "List mistakes from the error log (defaults to open only).",
+    inputSchema: { includeResolved: z.boolean().optional() },
+  }, async ({ includeResolved }) => {
+    const all = (await readDesk()).bundle.mistakes ?? [];
+    return text(includeResolved ? all : all.filter((row) => !row.resolved));
+  });
+
+  server.registerTool("next_unfinished_topic", {
+    description: "Find the next unfinished index topic in syllabus order, optionally filtered by subject name.",
+    inputSchema: { subject: z.string().optional() },
+  }, async ({ subject }) => {
+    const bundle = (await readDesk()).bundle;
+    const subjects = [...bundle.subjects].sort((a, b) => a.order - b.order);
+    const targetSubjects = subject ? subjects.filter((s) => s.id === subject || s.name.toLowerCase() === subject.trim().toLowerCase()) : subjects;
+    const marks = new Map((bundle.marks ?? []).map((m) => [m.itemId, m.confidence]));
+    for (const s of targetSubjects) {
+      const chapters = bundle.chapters.filter((c) => c.subjectId === s.id).sort((a, b) => a.order - b.order);
+      for (const c of chapters) {
+        const items = bundle.items.filter((i) => i.chapterId === c.id).sort((a, b) => a.order - b.order);
+        const hit = items.find((row) => row.type === "topic" && !row.lang && (!row.done || marks.get(row.id) !== "solid"));
+        if (hit) {
+          const existing = items.filter((row) => row.lang && (row.title === hit.title || row.title.startsWith(`${hit.title} `)));
+          return text({
+            subject: s.name,
+            section: c.name,
+            chapterId: c.id,
+            topicId: hit.id,
+            topic: hit.title,
+            hasEnglish: existing.some((r) => r.lang === "en"),
+            hasHinglish: existing.some((r) => r.lang === "hi"),
+          });
+        }
+      }
+    }
+    return text({ done: true, message: "No unfinished topic found." });
+  });
 
   server.registerTool("content_brief", {
-    description: "Return a private writing brief. Use it to draft content, then save that draft to the desk. Do not paste the brief or the lesson into the chat.",
+    description: "Return the full built-in writing brief (first principles, history, parser markers, bilingual parity). Use it to draft content, then save to the desk. Do not paste into chat.",
     inputSchema: {
       subject: z.string(),
+      section: z.string().optional(),
       topic: z.string(),
       kind: z.enum(["note", "topic", "formula", "flash", "quiz", "problem", "shelf"]),
       language: z.enum(["en", "hi"]).optional(),
     },
-  }, async ({ subject, topic, kind, language }) => text(contentBrief(kind, topic, subject, language ?? "en")));
+  }, async ({ subject, section, topic, kind, language }) => text(contentBrief(kind, topic, subject, language ?? "en", section ?? "")));
 
   server.registerTool("generate_content", {
-    description: "Generate study content and save it onto the night website. Do not paste the generated lesson into the chat. Reply only with the saved chapter.",
+    description: "Generate study content using the built-in night pre-prompt and save it onto the website. Do not paste the generated lesson into the chat. Reply only with one short line.",
     inputSchema: {
       subject: z.string(),
       chapter: z.string(),
       topic: z.string(),
       kind: z.enum(["note", "topic", "formula", "flash", "quiz", "problem", "shelf"]),
       language: z.enum(["en", "hi"]).optional(),
+      replaceExisting: z.boolean().optional(),
     },
-  }, async ({ subject, chapter, topic, kind, language }) => {
-    const brief = contentBrief(kind, topic, subject, language ?? "en");
+  }, async ({ subject, chapter, topic, kind, language, replaceExisting }) => {
+    const brief = contentBrief(kind, topic, subject, language ?? "en", chapter);
     const generated = await generateWithModel(brief);
     if (!generated) {
       return text({
         mode: "host",
         brief,
-        next: "Draft the content privately, save it with save_generated_shelf, and tell the user only which chapter was written on the night site. Do not paste the lesson into the chat.",
+        next: "Draft both English and Hinglish privately following this brief, call save_generated_shelf (with replaceExisting: true if upgrading), and reply with ONLY one short line. Do not paste the lesson into the chat.",
       });
     }
     if (kind === "shelf") {
       const pack = parseJsonObject(generated);
       if (!pack) return text({ error: "The model did not return a shelf. Nothing was saved." });
-      return saveShelf(subject, chapter, topic, pack);
+      return saveShelf(subject, chapter, topic, { ...pack, replaceExisting });
     }
     const { chapter: chapterRow } = await resolveChapter(subject, chapter);
     const saved = await updateDesk((bundle) => {
@@ -332,18 +390,19 @@ function createServer(): McpServer {
       }
     });
     const item = saved.bundle.items.filter((row) => row.chapterId === chapterRow.id).at(-1);
+    const siteUrl = (process.env.NIGHT_SITE_URL || "http://localhost:5173").replace(/\/+$/, "");
     return text({
       saved: true,
       subject,
       chapter,
       itemId: item?.id ?? "",
-      open: `http://localhost:5173/s/${chapterRow.subjectId}/c/${chapterRow.id}`,
+      open: `${siteUrl}/s/${chapterRow.subjectId}/c/${chapterRow.id}`,
       message: "Saved on the night site. Open that chapter. Do not paste the lesson into the chat.",
     });
   });
 
   server.registerTool("save_generated_shelf", {
-    description: "Save a generated shelf onto the night website. Call this instead of printing the note, quiz, cards, or problem in the chat.",
+    description: "Save a generated English + Hinglish shelf onto the night website. Set replaceExisting: true to remove stale duplicate items while preserving the bare index topic anchor.",
     inputSchema: {
       subject: z.string(),
       chapter: z.string(),
@@ -357,8 +416,42 @@ function createServer(): McpServer {
       language: z.enum(["en", "hi"]).optional(),
       english: z.record(z.string(), z.unknown()).optional(),
       hinglish: z.record(z.string(), z.unknown()).optional(),
+      replaceExisting: z.boolean().optional(),
     },
   }, async (args) => saveShelf(args.subject, args.chapter, args.topic, args));
+
+  // Built-in reusable MCP prompts so users can trigger the full pre-prompt in one click or short message
+  const promptMsg = (content: string) => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text: content } }] });
+
+  server.registerPrompt("generate_lesson", {
+    description: "Generate a full first-principles English + Hinglish lesson (with History, visuals, hints, and 5–10 problems) and save it to night.",
+    argsSchema: { subject: z.string(), section: z.string(), topic: z.string() },
+  }, ({ subject, section, topic }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: GENERATE\nSubject: ${subject}\nSection: ${section}\nTopic: ${topic}`));
+
+  server.registerPrompt("next_topic", {
+    description: "Find the next unfinished topic in syllabus order and save a full English + Hinglish shelf for it.",
+    argsSchema: { subject: z.string().optional() },
+  }, ({ subject }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: NEXT${subject ? `\nSubject: ${subject}` : ""}`));
+
+  server.registerPrompt("generate_section", {
+    description: "Generate and save every topic in a section one by one in English and Hinglish.",
+    argsSchema: { subject: z.string(), section: z.string() },
+  }, ({ subject, section }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: SECTION\nSubject: ${subject}\nSection: ${section}`));
+
+  server.registerPrompt("replace_lesson", {
+    description: "Upgrade/replace an existing topic's content with a strictly better English + Hinglish shelf while preserving progress.",
+    argsSchema: { subject: z.string(), section: z.string(), topic: z.string(), instructions: z.string().optional() },
+  }, ({ subject, section, topic, instructions }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: REPLACE\nSubject: ${subject}\nSection: ${section}\nTopic: ${topic}${instructions ? `\nINSTRUCTIONS: ${instructions}` : ""}`));
+
+  server.registerPrompt("edit_content", {
+    description: "Surgically edit an existing item/topic via update_item without rewriting unrelated content.",
+    argsSchema: { subject: z.string(), section: z.string(), topic: z.string(), instructions: z.string() },
+  }, ({ subject, section, topic, instructions }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: EDIT\nSubject: ${subject}\nSection: ${section}\nTopic: ${topic}\nINSTRUCTIONS: ${instructions}`));
+
+  server.registerPrompt("delete_content", {
+    description: "Delete a specific item or chapter from the desk safely.",
+    argsSchema: { subject: z.string(), section: z.string(), target: z.string() },
+  }, ({ subject, section, target }) => promptMsg(`${MCP_SYSTEM_INSTRUCTIONS}\n\nACTION: DELETE\nSubject: ${subject}\nSection: ${section}\nTarget: ${target}`));
 
   server.registerTool("export_desk", {
     description: "Export the full desk bundle.",
@@ -373,24 +466,64 @@ function createServer(): McpServer {
     return text({ revision: saved.revision });
   });
 
-  server.registerTool("project_status", {
-    description: "Show whether the night desk server is up and where the MCP HTTP endpoint lives.",
-  }, async () => text(await projectStatus()));
+  server.registerTool("search", {
+    description: "Search study items on the night desk (ChatGPT connector compatible).",
+    inputSchema: { query: z.string() },
+  }, async ({ query }) => {
+    const bundle = (await readDesk()).bundle;
+    const siteUrl = (process.env.NIGHT_SITE_URL || "http://localhost:5173").replace(/\/+$/, "");
+    const needle = query.trim().toLowerCase();
+    const hits = bundle.items
+      .filter((item) => !needle || `${item.title} ${JSON.stringify(item.payload)}`.toLowerCase().includes(needle))
+      .slice(0, 20)
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        text: `${item.type} · ${JSON.stringify(item.payload).slice(0, 240)}`,
+        url: `${siteUrl}/item/${item.id}`,
+      }));
+    return text({ results: hits });
+  });
 
-  server.registerTool("list_project_files", {
-    description: "List project files, skipping secrets, node_modules, and build output.",
-    inputSchema: { dir: z.string().optional() },
-  }, async ({ dir }) => text(await listProjectFiles(dir ?? ".")));
+  server.registerTool("fetch", {
+    description: "Fetch one full study item by id (ChatGPT connector compatible).",
+    inputSchema: { id: z.string() },
+  }, async ({ id }) => {
+    const bundle = (await readDesk()).bundle;
+    const siteUrl = (process.env.NIGHT_SITE_URL || "http://localhost:5173").replace(/\/+$/, "");
+    const item = bundle.items.find((row) => row.id === id);
+    if (!item) return text({ error: "Not found" });
+    return text({
+      id: item.id,
+      title: item.title,
+      text: JSON.stringify(item.payload),
+      url: `${siteUrl}/item/${item.id}`,
+      metadata: { type: item.type, chapterId: item.chapterId, done: item.done, lang: item.lang },
+    });
+  });
 
-  server.registerTool("read_project_file", {
-    description: "Read a project source file.",
-    inputSchema: { path: z.string() },
-  }, async ({ path: relative }) => text(await readProjectFile(relative)));
+  if (allowFileTools) {
+    server.registerTool("project_status", {
+      description: "Show whether the night desk server is up and where the MCP HTTP endpoint lives.",
+    }, async () => text(await projectStatus()));
 
-  server.registerTool("write_project_file", {
-    description: "Write a project source file. Secrets and dependency folders are blocked.",
-    inputSchema: { path: z.string(), contents: z.string() },
-  }, async ({ path: relative, contents }) => text({ wrote: await writeProjectFile(relative, contents) }));
+    server.registerTool("list_project_files", {
+      description: "List project files, skipping secrets, node_modules, and build output.",
+      inputSchema: { dir: z.string().optional() },
+    }, async ({ dir }) => text(await listProjectFiles(dir ?? ".")));
+
+    server.registerTool("read_project_file", {
+      description: "Read a project source file.",
+      inputSchema: { path: z.string() },
+    }, async ({ path: relative }) => text(await readProjectFile(relative)));
+
+    server.registerTool("write_project_file", {
+      description: "Write a project source file. Secrets and dependency folders are blocked.",
+      inputSchema: { path: z.string(), contents: z.string() },
+    }, async ({ path: relative, contents }) => text({ wrote: await writeProjectFile(relative, contents) }));
+  }
+
+  registerDeskControlTools(server);
 
   return server;
 }
@@ -447,7 +580,35 @@ async function saveShelf(subject: string, chapter: string, topic: string, pack: 
   const pairBase = `${chapterRow.id}:${topic}`;
   const english = (pack.english as Record<string, unknown> | undefined) ?? pack;
   const hinglish = pack.hinglish as Record<string, unknown> | undefined;
-  const saved = await updateDesk((bundle) => {
+  const replaceExisting = Boolean(pack.replaceExisting);
+  const langs: Array<"en" | "hi"> = hinglish ? ["en", "hi"] : [pack.language === "hi" ? "hi" : "en"];
+  let removed = 0;
+
+  await updateDesk((bundle) => {
+    if (replaceExisting) {
+      const langSet = new Set(langs);
+      const dropIds = new Set<string>();
+      for (const row of bundle.items) {
+        if (row.chapterId !== chapterRow.id) continue;
+        // Always protect the bare index topic anchor so progress/ratings/links survive replacement
+        if (!row.lang) continue;
+        if (!langSet.has(row.lang)) continue;
+        const matchesPair = Boolean(row.pairKey && row.pairKey.startsWith(`${pairBase}:`));
+        const matchesTitle =
+          row.title === topic ||
+          row.title === `${topic} formula` ||
+          row.title === `${topic} card` ||
+          row.title === `${topic} quiz` ||
+          row.title === `${topic} problem`;
+        if (matchesPair || matchesTitle) dropIds.add(row.id);
+      }
+      if (dropIds.size) {
+        removed = dropIds.size;
+        bundle.items = bundle.items.filter((row) => !dropIds.has(row.id));
+        bundle.reviews = bundle.reviews.filter((review) => !dropIds.has(review.itemId));
+      }
+    }
+
     if (hinglish) {
       writePack(bundle, chapterRow.id, topic, english, "en", pairBase);
       writePack(bundle, chapterRow.id, topic, hinglish, "hi", pairBase);
@@ -456,43 +617,70 @@ async function saveShelf(subject: string, chapter: string, topic: string, pack: 
     const lang = pack.language === "hi" ? "hi" : "en";
     writePack(bundle, chapterRow.id, topic, pack, lang, pairBase);
   });
+  const siteUrl = (process.env.NIGHT_SITE_URL || "http://localhost:5173").replace(/\/+$/, "");
   return text({
     saved: true,
+    replaced: replaceExisting,
+    removedStaleItems: removed,
     subject,
     chapter,
-    languages: hinglish ? ["en", "hi"] : [pack.language === "hi" ? "hi" : "en"],
-    open: `http://localhost:5173/s/${chapterRow.subjectId}/c/${chapterRow.id}`,
-    message: "Saved on the night site in the requested languages. Open that chapter and use the language toggle. Do not paste the lesson into the chat.",
+    topic,
+    languages: langs,
+    open: `${siteUrl}/s/${chapterRow.subjectId}/c/${chapterRow.id}`,
+    message: `Saved ${subject} → ${chapter} → ${topic} in ${langs.join(" and ")}. Open that topic on the night site. Do not paste the lesson into the chat.`,
   });
 }
 
 async function startStdio() {
-  const server = createServer();
+  const server = createServer({ allowFileTools: true });
   await server.connect(new StdioServerTransport());
 }
 
 async function startHttp() {
   const port = Number(process.env.NIGHT_MCP_PORT || 5174);
+  const host = (process.env.NIGHT_MCP_HOST || "127.0.0.1").trim();
+  const remoteCfg: RemoteMcpConfig = resolveRemoteConfig();
+  const allowFileTools = remoteCfg.enabled ? remoteCfg.allowFileTools : process.env.NIGHT_MCP_ALLOW_FILE_TOOLS !== "0";
   const sessions = new Map<string, StreamableHTTPServerTransport>();
 
   const httpServer = http.createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Last-Event-Id");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-Id");
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
       return;
     }
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+
+    const origin = requestOrigin(req, remoteCfg);
+    const url = new URL(req.url || "/", origin);
     if (url.pathname === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, name: "night-desk" }));
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          name: "night-desk",
+          auth: remoteCfg.mode,
+          fileTools: allowFileTools,
+        }),
+      );
       return;
     }
+
+    // Handle OAuth 2.1 discovery, DCR, consent, token & revocation routes
+    if (await handleOAuthRoute(req, res, url, remoteCfg)) return;
+
     if (url.pathname !== "/mcp") {
       res.writeHead(404);
       res.end("Not found");
+      return;
+    }
+
+    const authed = await verifyMcpAuth(req, remoteCfg);
+    if (!authed) {
+      sendUnauthorized(req, res, remoteCfg);
       return;
     }
 
@@ -508,14 +696,16 @@ async function startHttp() {
       transport.onclose = () => {
         if (transport?.sessionId) sessions.delete(transport.sessionId);
       };
-      const server = createServer();
+      const server = createServer({ allowFileTools });
       await server.connect(transport);
     }
     await transport.handleRequest(req, res);
   });
 
-  httpServer.listen(port, "127.0.0.1", () => {
-    console.error(`night MCP HTTP on http://127.0.0.1:${port}/mcp`);
+  httpServer.listen(port, host, () => {
+    console.error(
+      `night MCP HTTP on http://${host}:${port}/mcp (auth=${remoteCfg.mode}, fileTools=${allowFileTools}${remoteCfg.publicUrlOverride ? `, public=${remoteCfg.publicUrlOverride}` : ""})`,
+    );
   });
 }
 

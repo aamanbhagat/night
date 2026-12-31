@@ -3,11 +3,11 @@ import { selectHtml } from "../controls";
 import { listPlan, listSubjects } from "../db";
 import { dueRevisions } from "../revision";
 import { DAYS } from "../types";
-import { esc, weekdayIndex } from "../util";
+import { esc, todayKey, weekdayIndex } from "../util";
 
 const START_HOUR = 6;
 const END_HOUR = 23;
-const HOUR_PX = 44;
+const HOUR_PX = 48;
 
 function minutes(value: string): number {
   const [h, m] = value.split(":").map(Number);
@@ -15,10 +15,9 @@ function minutes(value: string): number {
 }
 
 export async function renderPlan(): Promise<string> {
-  const blocks = await listPlan();
-  const subjects = await listSubjects();
+  const [blocks, subjects, due] = await Promise.all([listPlan(), listSubjects(), dueRevisions()]);
   const today = weekdayIndex();
-  const due = await dueRevisions();
+  const todayStr = todayKey();
   const now = new Date();
   const nowMin = now.getHours() * 60 + now.getMinutes();
   const subjectOptions = [{ value: "", label: "no subject" }].concat(
@@ -31,11 +30,16 @@ export async function renderPlan(): Promise<string> {
     const cards = slots
       .map((block) => {
         const top = ((minutes(block.start) - START_HOUR * 60) / 60) * HOUR_PX;
-        const height = Math.max(28, ((minutes(block.end) - minutes(block.start)) / 60) * HOUR_PX - 4);
-        return `<article class="tt-block ${block.kind ?? "study"}" style="top:${top}px;height:${height}px">
+        const height = Math.max(36, ((minutes(block.end) - minutes(block.start)) / 60) * HOUR_PX - 4);
+        const done = block.doneDate === todayStr;
+        return `<article class="tt-block ${block.kind ?? "study"}${done ? " done" : ""}" style="top:${top}px;height:${height}px">
           <b>${esc(block.title)}</b>
           <span>${esc(block.start)}–${esc(block.end)}</span>
-          <button class="mini" type="button" data-delete-plan="${block.id}">remove</button>
+          <div class="tt-actions">
+            <button class="mini" type="button" data-launch-plan="${block.id}">start</button>
+            <button class="mini" type="button" data-done-plan="${block.id}">${done ? "✓" : "done"}</button>
+            <button class="mini" type="button" data-delete-plan="${block.id}">×</button>
+          </div>
         </article>`;
       })
       .join("");
@@ -52,6 +56,8 @@ export async function renderPlan(): Promise<string> {
     <p class="sub">${t("planSub")}</p>
     <div class="actions">
       <button class="hotbtn" type="button" data-fill-revision>${t("placeRevision")}</button>
+      <button class="ghost" type="button" data-reschedule-missed>Reschedule missed</button>
+      <button class="ghost" type="button" data-export-ics>Export .ics</button>
       <a class="ghost" href="/revise">${due.length} revision${due.length === 1 ? "" : "s"} due</a>
     </div>
     <div class="timetable">

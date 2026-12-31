@@ -1,6 +1,8 @@
 import { getLang, t } from "../i18n";
 import { selectHtml } from "../controls";
-import { getChapter, getFile, getItem, getMark, getSubject, listItems } from "../db";
+import { getChapter, getFile, getItem, getMark, getSubject, listAttempts, listChapters, listItems, listMarks, listSubjects } from "../db";
+import { extractFormulaMasks } from "../cloze";
+import { buildConceptGraph, buildLinkResolver, extractPrerequisites } from "../graph";
 import { itemForLang } from "../locale";
 import { renderInline, renderMarkdown, withHeadingIds } from "../markdown";
 import { renderLessonProblems, splitLessonProblems } from "../lesson-problems";
@@ -25,7 +27,7 @@ function editorFields(item: Item): string {
     case "note": {
       const payload = item.payload as NotePayload;
       return `<label>markdown<textarea name="markdown">${esc(payload.markdown)}</textarea></label>
-        <p class="hint">Use $...$ for inline math and $$...$$ for a block.</p>`;
+        <p class="hint">Supports $...$ math, [[wikilinks]], Prerequisites: [[A]], {{c1::cloze}}, \`\`\`mermaid, \`\`\`plot, \`\`\`svg, and runnable js/py/rs code fences.</p>`;
     }
     case "formula": {
       const payload = item.payload as FormulaPayload;
@@ -73,14 +75,21 @@ function editorFields(item: Item): string {
   }
 }
 
-async function reader(item: Item): Promise<string> {
+async function reader(item: Item, resolveLink: (target: string) => Item | undefined): Promise<string> {
   switch (item.type) {
     case "note":
-      return `<div class="prose">${renderMarkdown((item.payload as NotePayload).markdown || "_empty note_")}</div>`;
+      return `<div class="prose">${renderMarkdown((item.payload as NotePayload).markdown || "_empty note_", { resolveLink })}</div>`;
     case "formula": {
       const payload = item.payload as FormulaPayload;
       const tex = payload.expression.replace(/^\$\$?|\$\$?$/g, "").trim();
-      return `<div class="prose">${renderMarkdown(tex ? `$$${tex}$$` : "")}</div>
+      const mask = extractFormulaMasks(item)[0];
+      return `<div class="prose" data-formula-full>${renderMarkdown(tex ? `$$${tex}$$` : "")}</div>
+        ${
+          mask
+            ? `<div class="panel" data-formula-mask hidden><div class="body"><p class="hint">Recall the hidden part:</p><div class="prose">${mask.promptHtml}</div><button type="button" class="mini" data-cloze-reveal data-cloze-answer="${esc(mask.answer)}" aria-pressed="false">[reveal RHS]</button></div></div>
+               <div class="actions"><button type="button" class="mini" data-toggle-formula-mask>Mask formula</button></div>`
+            : ""
+        }
         <p class="prose">${renderInline(payload.meaning || "")}</p>`;
     }
     case "link": {
@@ -106,19 +115,19 @@ async function reader(item: Item): Promise<string> {
               .map((choice) => `<button type="button" class="choice" data-choice="${esc(choice)}">${esc(choice)}</button>`)
               .join("")
           : `<form class="form" data-short-quiz data-quiz-item="${item.id}"><label>your answer<input name="answer" required></label><button class="hotbtn" type="submit">Check</button></form>`;
-      return `<div class="prose">${renderMarkdown(payload.prompt || "")}</div>
+      return `<div class="prose">${renderMarkdown(payload.prompt || "", { resolveLink })}</div>
         <div data-quiz-box data-quiz-item="${item.id}">${choices}</div>
         <p data-quiz-result></p>`;
     }
     case "problem": {
       const payload = item.payload as ProblemPayload;
-      return `<div class="prose">${renderMarkdown(payload.prompt || "")}</div>
+      return `<div class="prose">${renderMarkdown(payload.prompt || "", { resolveLink })}</div>
         <div class="actions"><button class="ghost" type="button" data-reveal>Reveal solution</button></div>
-        <div class="panel" data-solution hidden><div class="body prose">${renderMarkdown(payload.solution || "")}</div></div>`;
+        <div class="panel" data-solution hidden><div class="body prose">${renderMarkdown(payload.solution || "", { resolveLink })}</div></div>`;
     }
     case "topic": {
       const payload = item.payload as TopicPayload;
-      return `<div class="prose">${renderMarkdown(payload.detail || item.title)}</div>`;
+      return `<div class="prose">${renderMarkdown(payload.detail || item.title, { resolveLink })}</div>`;
     }
     case "file": {
       const payload = item.payload as FilePayload;
@@ -132,18 +141,18 @@ async function reader(item: Item): Promise<string> {
   }
 }
 
-async function learnedText(item: Item): Promise<string> {
-  if (item.type === "note") return renderMarkdown((item.payload as NotePayload).markdown || item.title);
-  if (item.type === "problem") return renderMarkdown((item.payload as ProblemPayload).prompt || item.title);
+async function learnedText(item: Item, resolveLink: (target: string) => Item | undefined): Promise<string> {
+  if (item.type === "note") return renderMarkdown((item.payload as NotePayload).markdown || item.title, { resolveLink });
+  if (item.type === "problem") return renderMarkdown((item.payload as ProblemPayload).prompt || item.title, { resolveLink });
   if (item.type === "formula") {
     const payload = item.payload as FormulaPayload;
-    return renderMarkdown(`${payload.expression}\n\n${payload.meaning}`);
+    return renderMarkdown(`${payload.expression}\n\n${payload.meaning}`, { resolveLink });
   }
-  if (item.type === "topic") return renderMarkdown((item.payload as TopicPayload).detail || item.title);
+  if (item.type === "topic") return renderMarkdown((item.payload as TopicPayload).detail || item.title, { resolveLink });
   return esc(item.title);
 }
 
-async function studyDesk(item: Item): Promise<string> {
+async function studyDesk(item: Item, resolveLink: (target: string) => Item | undefined): Promise<string> {
   if (!["topic", "note", "problem", "formula"].includes(item.type)) return "";
   const mark = await getMark(item.id);
   return `
@@ -164,15 +173,21 @@ async function studyDesk(item: Item): Promise<string> {
         <input type="hidden" name="topic" value="${esc(item.title)}">
         <input type="hidden" name="mode" value="duck">
         <p class="hint">${t("duckHint")}</p>
-        <label>${t("yourExplanation")}<textarea name="answer" required placeholder="${t("teachStart")}"></textarea></label>
-        <div class="actions"><button class="hotbtn" type="submit">${t("checkDuck")}</button></div>
+        <label>${t("yourExplanation")}<textarea name="answer" id="item-duck-input" required placeholder="${t("teachStart")}"></textarea></label>
+        <div class="actions">
+          <button class="hotbtn" type="submit">${t("checkDuck")}</button>
+          <button class="mini" type="button" data-voice-for="item-duck-input">🎤 Voice</button>
+        </div>
       </form>
 
       <div class="form" data-method-panel="blurt" hidden>
         <p class="hint">${t("blurtHint")}</p>
-        <label>${t("brainDump")}<textarea data-blurt rows="6" placeholder="${t("rememberAll")}"></textarea></label>
-        <div class="actions"><button class="ghost" type="button" data-reveal-topic>${t("revealStudied")}</button></div>
-        <div class="prose" data-topic-body hidden>${await learnedText(item)}</div>
+        <label>${t("brainDump")}<textarea data-blurt id="item-blurt-input" rows="6" placeholder="${t("rememberAll")}"></textarea></label>
+        <div class="actions">
+          <button class="mini" type="button" data-voice-for="item-blurt-input">🎤 Voice</button>
+          <button class="ghost" type="button" data-reveal-topic>${t("revealStudied")}</button>
+        </div>
+        <div class="prose" data-topic-body hidden>${await learnedText(item, resolveLink)}</div>
         <label>${t("whatMissed")}<textarea data-blurt-missed rows="3" placeholder="${t("missedPoints")}"></textarea></label>
         <div class="actions"><button class="ghost" type="button" data-save-blurt="${item.id}">${t("saveGaps")}</button></div>
       </div>
@@ -182,8 +197,11 @@ async function studyDesk(item: Item): Promise<string> {
         <input type="hidden" name="topic" value="${esc(item.title)}">
         <input type="hidden" name="mode" value="feynman">
         <p class="hint">${t("feynmanHint")}</p>
-        <label>${t("plainExplanation")}<textarea name="answer" required placeholder="${t("explainBeginner")}"></textarea></label>
-        <div class="actions"><button class="hotbtn" type="submit">${t("checkPlain")}</button></div>
+        <label>${t("plainExplanation")}<textarea name="answer" id="item-feynman-input" required placeholder="${t("explainBeginner")}"></textarea></label>
+        <div class="actions">
+          <button class="hotbtn" type="submit">${t("checkPlain")}</button>
+          <button class="mini" type="button" data-voice-for="item-feynman-input">🎤 Voice</button>
+        </div>
       </form>
 
       <div class="form" data-method-panel="exam" hidden>
@@ -221,11 +239,22 @@ async function studyDesk(item: Item): Promise<string> {
 export async function renderItem(id: string): Promise<string> {
   const stored = await getItem(id);
   if (!stored) return `<div class="empty">That item is gone. <a href="/">Back to the desk →</a></div>`;
-  const chapterItems = await listItems(stored.chapterId);
+  const [chapterItems, allItems, allSubjects, allChapters, allMarks] = await Promise.all([
+    listItems(stored.chapterId),
+    listItems(),
+    listSubjects(),
+    listChapters(),
+    listMarks(),
+  ]);
   const item = itemForLang(stored, chapterItems);
   const chapter = await getChapter(item.chapterId);
   const subject = chapter ? await getSubject(chapter.subjectId) : undefined;
-  const topicAnchor = stored.type === "topic" && !stored.lang ? stored : chapterItems.find((row) => row.type === "topic" && !row.lang && (row.title === stored.title || stored.title.startsWith(row.title)));
+  const topicAnchor =
+    stored.type === "topic" && !stored.lang
+      ? stored
+      : chapterItems.find((row) => row.type === "topic" && !row.lang && (row.title === stored.title || stored.title.startsWith(row.title)));
+
+  const resolveLink = buildLinkResolver(allItems);
   const lessonSource =
     item.type === "topic"
       ? (item.payload as TopicPayload).detail || item.title
@@ -233,12 +262,28 @@ export async function renderItem(id: string): Promise<string> {
         ? (item.payload as NotePayload).markdown || item.title
         : "";
   const split = lessonSource ? splitLessonProblems(lessonSource) : { lesson: "", problems: [] };
-  const rendered = lessonSource ? withHeadingIds(renderMarkdown(split.lesson || lessonSource)) : null;
-  const body = rendered ? `<div class="prose">${rendered.html}</div>` : await reader(item);
+  const rendered = lessonSource ? withHeadingIds(renderMarkdown(split.lesson || lessonSource, { resolveLink })) : null;
+  const body = rendered ? `<div class="prose">${rendered.html}</div>` : await reader(item, resolveLink);
+  const attempts = await listAttempts((topicAnchor ?? item).id);
+
+  // Concept graph prerequisites & backlinks
+  const prereqNames = lessonSource ? extractPrerequisites(lessonSource) : [];
+  const markById = new Map(allMarks.map((m) => [m.itemId, m.confidence]));
+  const unstudiedPrereqs: Array<{ title: string; id?: string }> = [];
+  for (const name of prereqNames) {
+    const target = resolveLink(name);
+    if (!target || !target.done || markById.get(target.id) !== "solid") {
+      unstudiedPrereqs.push({ title: target?.title ?? name, id: target?.id });
+    }
+  }
+  const graph = buildConceptGraph(allSubjects, allChapters, allItems, allMarks);
+  const node = graph.byItem.get(item.id) ?? graph.byItem.get((topicAnchor ?? item).id);
+  const backlinks = (node?.incoming ?? []).map((bid) => allItems.find((i) => i.id === bid)).filter((x): x is Item => Boolean(x));
+
   const shelf = topicAnchor ? shelfForTopic(topicAnchor, chapterItems) : [];
   const shelfHtml = [];
   for (const piece of shelf) {
-    shelfHtml.push(`<article class="shelf-piece"><p class="k">${ITEM_LABEL[piece.type]}</p>${await reader(piece)}</article>`);
+    shelfHtml.push(`<article class="shelf-piece"><p class="k">${ITEM_LABEL[piece.type]}</p>${await reader(piece, resolveLink)}</article>`);
   }
 
   return `
@@ -248,24 +293,39 @@ export async function renderItem(id: string): Promise<string> {
     <h1>${esc(topicAnchor?.title ?? item.title)}</h1>
     <div class="actions">
       <button class="hotbtn" type="button" data-toggle-done="${(topicAnchor ?? item).id}">${(topicAnchor ?? item).done ? t("markUndone") : t("markDone")}</button>
+      <button class="mini" type="button" data-start-topic-timer data-subject="${esc(subject?.id ?? "")}" data-chapter="${esc(chapter?.id ?? "")}" data-item="${esc((topicAnchor ?? item).id)}" data-label="${esc(item.title)}">Focus 25m</button>
       <button class="mini" type="button" data-focus-mode>Focus</button>
       <button class="mini" type="button" data-rename-item="${item.id}">${t("rename")}</button>
       <button class="mini danger" type="button" data-delete-item="${item.id}" data-chapter="${item.chapterId}" data-subject="${chapter?.subjectId ?? ""}">${t("delete")}</button>
       <a class="mini" href="/practice/exam/${item.chapterId}">chapter exam</a>
     </div>
+    ${
+      unstudiedPrereqs.length
+        ? `<div class="prereq-alert"><b>Unstudied prerequisites:</b> ${unstudiedPrereqs
+            .map((p) => (p.id ? `<a href="/item/${esc(p.id)}">${esc(p.title)}</a>` : `<a href="/search?q=${encodeURIComponent(p.title)}">${esc(p.title)}</a>`))
+            .join(", ")}</div>`
+        : ""
+    }
     ${renderToc(rendered?.headings ?? [], split.problems)}
     <section class="block">
       <p class="k">${t("learn")}</p>
-      ${item.id === stored.id && getLang() === "hi" && !chapterItems.some((row) => row.lang === "hi" && (row.title === stored.title || row.title.startsWith(stored.title) || stored.title.startsWith(row.title))) ? `<p class="hint">Is topic ka Hinglish version abhi save nahi hai.</p>` : ""}
+      ${item.id === stored.id && getLang() === "hi" && !chapterItems.some((row) => row.lang === "hi" && (row.title === stored.title || row.title.startsWith(stored.title) || stored.title.startsWith(row.title))) ? `<p class="hint">Is topic ka Hinglish version abhi save nahi hai. <a href="/generate">Generate missing Hinglish →</a></p>` : ""}
       ${body}
     </section>
-    ${renderLessonProblems(split.problems, (topicAnchor ?? item).id)}
+    ${
+      backlinks.length
+        ? `<section class="block"><p class="k">// backlinks</p><div class="actions">${backlinks
+            .map((b) => `<a class="mini" href="/item/${esc(b.id)}">← ${esc(b.title)}</a>`)
+            .join("")}<a class="mini" href="/graph">view graph →</a></div></section>`
+        : ""
+    }
+    ${renderLessonProblems(split.problems, (topicAnchor ?? item).id, attempts)}
     ${
       shelfHtml.length
         ? `<section class="block"><p class="k">// shelf</p><h2>Cards, quiz, and problem</h2>${shelfHtml.join("")}</section>`
         : ""
     }
-    ${await studyDesk(topicAnchor ?? item)}
+    ${await studyDesk(topicAnchor ?? item, resolveLink)}
     <section class="block" data-edit-block>
       <p class="k">${t("edit")}</p>
       <h2>${t("edit")} ${ITEM_LABEL[item.type]}</h2>

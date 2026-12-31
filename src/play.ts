@@ -94,3 +94,43 @@ export async function runPython(code: string, stdin = ""): Promise<string> {
     return String(error);
   }
 }
+
+export async function runRust(
+  code: string,
+  stdin = "",
+  backend: "local" | "playground" = "local",
+): Promise<{ text: string; runner: string; ok: boolean }> {
+  try {
+    const response = await fetch("/api/play/rust", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, stdin, backend }),
+    });
+    const raw = await response.text();
+    let data: { output?: string; error?: string; runner?: string; ok?: boolean } = {};
+    try {
+      data = JSON.parse(raw) as typeof data;
+    } catch {
+      return {
+        text: `Rust runner returned HTTP ${response.status}: ${raw.slice(0, 200) || "non-JSON response"}`,
+        runner: backend,
+        ok: false,
+      };
+    }
+    if (!response.ok) {
+      return { text: data.error || "Rust runner failed.", runner: backend, ok: false };
+    }
+    return {
+      text: data.output || "(no output)",
+      runner: data.runner || backend,
+      ok: Boolean(data.ok),
+    };
+  } catch (error) {
+    return {
+      text: error instanceof Error ? error.message : String(error),
+      runner: backend,
+      ok: false,
+    };
+  }
+}
+

@@ -1,5 +1,11 @@
 {
   "name": "night-desk",
-  "url": "http://127.0.0.1:5174/mcp",
-  "note": "ChatGPT needs a public HTTPS URL or Secure MCP Tunnel. Start npm run mcp:http, then expose http://127.0.0.1:5174/mcp."
+  "url": "https://<your-public-domain>/mcp",
+  "localUrl": "http://127.0.0.1:5174/mcp",
+  "auth": {
+    "type": "oauth2.1",
+    "discovery": "https://<your-public-domain>/.well-known/oauth-protected-resource/mcp",
+    "notes": "Set NIGHT_MCP_PASSWORD (OAuth 2.1 + PKCE + DCR) and NIGHT_MCP_PUBLIC_URL=https://<your-public-domain>, run npm run mcp:http, then expose port 5174 with cloudflared or tailscale funnel. Works with claude.ai Custom Connectors and chatgpt.com Plugins/MCP servers."
+  }
 }
+

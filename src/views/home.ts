@@ -2,26 +2,32 @@ import { t } from "../i18n";
 import { accuracySummary, nextOpenTopic } from "../accuracy";
 import { getItem, getMeta, listMistakes, listPlan, listReviews, listSubjects } from "../db";
 import { barHtml, progressMaps } from "../progress";
+import { decayingTopics } from "../revision";
 import { isDue } from "../srs";
 import { currentStreak, minutesToday } from "../timer";
-import { DAYS, type Item } from "../types";
+import type { Item } from "../types";
 import { esc, formatMinutes, pad2, weekdayIndex } from "../util";
 
 export async function renderHome(): Promise<string> {
-  const subjects = await listSubjects();
-  const maps = await progressMaps();
+  const [subjects, maps, streak, minutes, reviews, last, allPlan, next, accuracy, allMistakes, decaying] = await Promise.all([
+    listSubjects(),
+    progressMaps(),
+    currentStreak(),
+    minutesToday(),
+    listReviews(),
+    getMeta<{ itemId: string } | null>("lastOpened", null),
+    listPlan(),
+    nextOpenTopic(),
+    accuracySummary(),
+    listMistakes(),
+    decayingTopics(80, 4),
+  ]);
   const overall = maps.overall;
-  const streak = await currentStreak();
-  const minutes = await minutesToday();
-  const reviews = await listReviews();
   const due = reviews.filter((review) => isDue(review)).length;
-  const last = await getMeta<{ itemId: string } | null>("lastOpened", null);
   const lastItem: Item | undefined = last ? await getItem(last.itemId) : undefined;
   const today = weekdayIndex();
-  const plan = (await listPlan()).filter((block) => block.day === today);
-  const next = await nextOpenTopic();
-  const accuracy = await accuracySummary();
-  const mistakes = (await listMistakes()).filter((mistake) => !mistake.resolved).slice(0, 4);
+  const plan = allPlan.filter((block) => block.day === today);
+  const mistakes = allMistakes.filter((mistake) => !mistake.resolved).slice(0, 4);
 
   const cards = [];
   for (const [index, subject] of subjects.entries()) {
@@ -56,7 +62,13 @@ export async function renderHome(): Promise<string> {
           <a class="open" href="${continueHref}"><span>${esc(continueLabel)}</span><span aria-hidden="true">→</span></a>
           <p class="trust">${next ? `${esc(next.subject.name)} / ${esc(next.chapter.name)}` : t("noSignup")}</p>
         </div>
-        <div class="actions"><a class="hotbtn" href="/today">Start today</a></div>
+        <div class="actions">
+          <a class="hotbtn" href="/today">Start today</a>
+          <a class="ghost" href="/stats">Analytics</a>
+          <a class="ghost" href="/practice/exam">Mock exam</a>
+          <a class="ghost" href="/graph">Concept graph</a>
+          <button class="ghost" type="button" data-open-palette>⌘K Search</button>
+        </div>
       </div>
       <aside class="facts">
         <div class="fh">${t("glance")}</div>
@@ -71,6 +83,16 @@ export async function renderHome(): Promise<string> {
         <div class="fp">${barHtml(overall, true)} <b>${overall.percent}%</b> <span>${overall.done} of ${overall.total} ${t("doneOf")}</span></div>
       </aside>
     </section>
+
+    ${
+      decaying.length
+        ? `<section class="block">
+            <div class="prereq-alert">
+              <b>Mastery decay alert:</b> ${decaying.map((d) => `<a href="/item/${esc(d.item.id)}">${esc(d.item.title)} (${d.retrievability}%)</a>`).join(" · ")}
+            </div>
+          </section>`
+        : ""
+    }
 
     <section class="block">
       <p class="k">${t("generateKicker")}</p>

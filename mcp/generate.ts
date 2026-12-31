@@ -1,72 +1,62 @@
+import { callAi, resolveAiConfig } from "../src/server/ai";
 import { WRITING_RULES } from "../src/writing";
 
 export type ContentKind = "note" | "topic" | "formula" | "flash" | "quiz" | "problem" | "shelf";
 
-export function contentBrief(kind: ContentKind, topic: string, subject: string, language = "en"): string {
+export function contentBrief(kind: ContentKind, topic: string, subject: string, language = "en", section = ""): string {
   const tongue =
     language === "hi"
-      ? "Write in Hinglish: Roman Hindi mixed with English technical terms. Keep formulas, code, and standard names exact."
+      ? "Write in Hinglish: Roman Hindi mixed with exact English technical terms. Keep formulas, code, LaTeX, [[wikilinks]], and English markers (## Problems, **Hint.**, **Solution.**, Prerequisites:) exact."
       : "Write in clear English.";
   const common = `Subject: ${subject}
-Topic: ${topic}
+${section ? `Section: ${section}\n` : ""}Topic: ${topic}
 ${tongue}
-${WRITING_RULES}
-Use markdown with headings, lists, tables, and math in $...$ or $$...$$ where the subject needs it.
-Write the full topic in depth. Cover every part of the topic and the section it sits in.
-At the end, give 5 to 10 problems from easy to super hard, with full solutions.
-Also include short practice prompts for duck, blurt, Feynman, exam, and stuck.`;
+${WRITING_RULES}`;
 
   if (kind === "note") {
-    return `${common}
-Return a full note with:
-- a short definition
-- the mechanism or derivation
-- a markdown table
-- a numbered method
-- one common mistake`;
+    return `${common}\nReturn the full in-depth markdown lesson (including History, Study methods, Self-check, and 5–10 ## Problems with **Hint.** and **Solution.**).`;
   }
-  if (kind === "topic") return `${common}\nReturn an in-depth topic explanation that covers every part of the topic and the section it sits in.`;
-  if (kind === "formula") return `${common}\nReturn JSON: {"expression":"TeX without dollar signs","meaning":"plain sentence"}`;
-  if (kind === "flash") return `${common}\nReturn JSON: {"front":"...","back":"..."}`;
+  if (kind === "topic") {
+    return `${common}\nReturn the full in-depth markdown topic lesson covering every part of the topic and its section.`;
+  }
+  if (kind === "formula") return `${common}\nReturn JSON only: {"expression":"TeX without dollar signs","meaning":"plain sentence"}`;
+  if (kind === "flash") return `${common}\nReturn JSON only: {"front":"...","back":"..."}`;
   if (kind === "quiz") {
-    return `${common}\nReturn JSON: {"kind":"mcq","prompt":"...","choices":["..."],"answer":"exact choice text"}`;
+    return `${common}\nReturn JSON only: {"kind":"mcq","prompt":"...","choices":["..."],"answer":"exact choice text verbatim"}`;
   }
-  if (kind === "problem") return `${common}\nReturn JSON: {"prompt":"...","solution":"worked solution"}`;
+  if (kind === "problem") return `${common}\nReturn JSON only: {"prompt":"...","solution":"full worked solution including skipped steps"}`;
   return `${common}
-Return JSON:
+Return JSON only:
 {
-  "note": "in-depth markdown note covering the whole topic",
-  "topic": "in-depth markdown topic covering the whole topic",
-  "formula": {"expression":"...","meaning":"..."},
-  "flashes": [{"front":"...","back":"..."}],
-  "quiz": {"prompt":"...","choices":["..."],"answer":"..."},
-  "problem": {"prompt":"...","solution":"..."}
+  "english": {
+    "note": "full in-depth markdown lesson (15 sections including History + ## Problems with **Hint.** and **Solution.**)",
+    "topicBody": "same full in-depth markdown lesson",
+    "formula": {"expression":"TeX without dollar signs","meaning":"plain sentence"},
+    "flashes": [{"front":"...","back":"..."}],
+    "quiz": {"prompt":"...","choices":["..."],"answer":"exact choice text verbatim"},
+    "problem": {"prompt":"...","solution":"worked solution"}
+  },
+  "hinglish": {
+    "note": "same full lesson in Roman-script Hinglish keeping exact English parser markers",
+    "topicBody": "same full Hinglish lesson",
+    "formula": {"expression":"...","meaning":"..."},
+    "flashes": [{"front":"...","back":"..."}],
+    "quiz": {"prompt":"...","choices":["..."],"answer":"exact choice text verbatim"},
+    "problem": {"prompt":"...","solution":"worked solution"}
+  }
 }
-Include enough flashcards to cover every key idea, at least six.
-Put 5 to 10 mixed problems, easy to super hard, with full solutions, at the end of the note and topic.`;
+When saving via \`save_generated_shelf\`, pass \`replaceExisting: true\` if upgrading an existing topic.`;
 }
 
 export async function generateWithModel(brief: string): Promise<string | null> {
-  const apiKey = process.env.XAI_API_KEY || process.env.GROK_API_KEY || "";
-  if (!apiKey) return null;
-  const response = await fetch("https://api.grok.com/v1/responses", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model: "grok-4.7", input: brief }),
-  });
-  if (!response.ok) return null;
-  const data = (await response.json()) as {
-    output_text?: string;
-    output?: Array<{ content?: Array<{ text?: string }> }>;
-  };
-  return (
-    data.output_text ||
-    data.output?.flatMap((row) => row.content ?? []).map((part) => part.text ?? "").join("") ||
-    null
-  );
+  const cfg = resolveAiConfig();
+  if (!cfg.ready) return null;
+  try {
+    const out = await callAi(brief);
+    return out.text || null;
+  } catch {
+    return null;
+  }
 }
 
 export function parseJsonObject(text: string): Record<string, unknown> | null {

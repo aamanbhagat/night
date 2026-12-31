@@ -8,6 +8,10 @@ export type TimerState = {
   focusMin: number;
   breakMin: number;
   startedAt: number | null;
+  subjectId?: string;
+  chapterId?: string;
+  itemId?: string;
+  label?: string;
 };
 
 const listeners = new Set<() => void>();
@@ -48,6 +52,9 @@ async function finishBlock(): Promise<void> {
     startedAt: state.startedAt ?? Date.now(),
     minutes,
     kind: state.mode,
+    subjectId: state.subjectId,
+    chapterId: state.chapterId,
+    itemId: state.itemId,
   });
   if (state.mode === "focus") {
     const days = await getMeta<string[]>("studyDays", []);
@@ -85,7 +92,15 @@ function startTick(): void {
   }, 1000);
 }
 
-export function startTimer(): void {
+export function startTimer(context?: { subjectId?: string; chapterId?: string; itemId?: string; label?: string }): void {
+  if (context) {
+    state.subjectId = context.subjectId;
+    state.chapterId = context.chapterId;
+    state.itemId = context.itemId;
+    state.label = context.label;
+    state.mode = "focus";
+    if (!state.running) state.remaining = state.focusMin * 60;
+  }
   if (state.running) return;
   state.running = true;
   state.startedAt = state.startedAt ?? Date.now();

@@ -1,6 +1,7 @@
 import {
   DEFAULT_SUBJECTS,
   type Chapter,
+  type ExamHistory,
   type FileRecord,
   type Item,
   type ItemPayload,
@@ -11,17 +12,20 @@ import {
   type Mistake,
   type TopicReview,
   type PlanBlock,
+  type ProblemAttempt,
   type QuizStat,
   type Review,
+  type ReviewLog,
+  type SavedSnippet,
   type Session,
   type Subject,
 } from "./types";
 import { uid } from "./util";
 
 const DB_NAME = "night-study";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 
-type StoreName =
+export type StoreName =
   | "subjects"
   | "chapters"
   | "items"
@@ -34,7 +38,11 @@ type StoreName =
   | "marks"
   | "mistakes"
   | "topicReviews"
-  | "ducks";
+  | "ducks"
+  | "examHistory"
+  | "snippets"
+  | "attempts"
+  | "reviewLogs";
 
 const STORE_NAMES: StoreName[] = [
   "subjects",
@@ -50,14 +58,23 @@ const STORE_NAMES: StoreName[] = [
   "mistakes",
   "topicReviews",
   "ducks",
+  "examHistory",
+  "snippets",
+  "attempts",
+  "reviewLogs",
 ];
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 const cache = new Map<StoreName, unknown[]>();
 let changeListener: (() => void) | null = null;
+let dirtyListener: ((store: StoreName, op: "put" | "del", key: string) => void) | null = null;
 
 export function setDbChangeListener(listener: (() => void) | null): void {
   changeListener = listener;
+}
+
+export function setDbDirtyListener(listener: ((store: StoreName, op: "put" | "del", key: string) => void) | null): void {
+  dirtyListener = listener;
 }
 
 function forget(store?: StoreName, notify = true): void {
@@ -86,6 +103,10 @@ function createStores(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains("mistakes")) db.createObjectStore("mistakes", { keyPath: "id" });
   if (!db.objectStoreNames.contains("topicReviews")) db.createObjectStore("topicReviews", { keyPath: "itemId" });
   if (!db.objectStoreNames.contains("ducks")) db.createObjectStore("ducks", { keyPath: "id" });
+  if (!db.objectStoreNames.contains("examHistory")) db.createObjectStore("examHistory", { keyPath: "id" });
+  if (!db.objectStoreNames.contains("snippets")) db.createObjectStore("snippets", { keyPath: "id" });
+  if (!db.objectStoreNames.contains("attempts")) db.createObjectStore("attempts", { keyPath: "key" });
+  if (!db.objectStoreNames.contains("reviewLogs")) db.createObjectStore("reviewLogs", { keyPath: "id" });
 }
 
 function openAt(version?: number): Promise<IDBDatabase> {
@@ -164,11 +185,25 @@ async function getOne<T>(store: StoreName, key: string): Promise<T | undefined> 
   });
 }
 
+function recordKey(store: StoreName, value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const rec = value as Record<string, unknown>;
+  if (store === "meta" || store === "attempts") return String(rec.key ?? "");
+  if (store === "reviews" || store === "stats" || store === "marks" || store === "topicReviews") {
+    return String(rec.itemId ?? "");
+  }
+  return String(rec.id ?? "");
+}
+
 async function putOne<T>(store: StoreName, value: T, notify = true): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).put(value);
   await txDone(tx);
+  if (notify) {
+    const k = recordKey(store, value);
+    if (k && !(store === "meta" && k === "deskRevision")) dirtyListener?.(store, "put", k);
+  }
   forget(store, notify);
 }
 
@@ -177,6 +212,7 @@ async function deleteOne(store: StoreName, key: string): Promise<void> {
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).delete(key);
   await txDone(tx);
+  dirtyListener?.(store, "del", key);
   forget(store);
 }
 
@@ -187,6 +223,10 @@ export async function putMany<T>(store: StoreName, rows: T[]): Promise<void> {
   const objectStore = tx.objectStore(store);
   for (const row of rows) objectStore.put(row);
   await txDone(tx);
+  for (const row of rows) {
+    const k = recordKey(store, row);
+    if (k) dirtyListener?.(store, "put", k);
+  }
   forget(store);
 }
 
@@ -483,8 +523,60 @@ export async function saveDuckSession(session: DuckSession): Promise<void> {
   await putOne("ducks", session);
 }
 
+export async function getDuckSession(id: string): Promise<DuckSession | undefined> {
+  return getOne<DuckSession>("ducks", id);
+}
+
 export async function deleteDuckSession(id: string): Promise<void> {
   await deleteOne("ducks", id);
+}
+
+export async function listExamHistory(): Promise<ExamHistory[]> {
+  const rows = await getAll<ExamHistory>("examHistory");
+  return rows.sort((a, b) => b.completedAt - a.completedAt);
+}
+
+export async function saveExamHistory(row: ExamHistory): Promise<void> {
+  await putOne("examHistory", row);
+}
+
+export async function deleteExamHistory(id: string): Promise<void> {
+  await deleteOne("examHistory", id);
+}
+
+export async function listSnippets(): Promise<SavedSnippet[]> {
+  const rows = await getAll<SavedSnippet>("snippets");
+  return rows.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function saveSnippet(snippet: SavedSnippet): Promise<void> {
+  await putOne("snippets", snippet);
+}
+
+export async function deleteSnippet(id: string): Promise<void> {
+  await deleteOne("snippets", id);
+}
+
+export async function listAttempts(itemId?: string): Promise<ProblemAttempt[]> {
+  const rows = await getAll<ProblemAttempt>("attempts");
+  return itemId ? rows.filter((row) => row.itemId === itemId) : rows;
+}
+
+export async function getAttempt(key: string): Promise<ProblemAttempt | undefined> {
+  return getOne<ProblemAttempt>("attempts", key);
+}
+
+export async function saveAttempt(attempt: ProblemAttempt): Promise<void> {
+  await putOne("attempts", attempt);
+}
+
+export async function listReviewLogs(): Promise<ReviewLog[]> {
+  const rows = await getAll<ReviewLog>("reviewLogs");
+  return rows.sort((a, b) => b.at - a.at);
+}
+
+export async function addReviewLog(log: ReviewLog): Promise<void> {
+  await putOne("reviewLogs", log);
 }
 
 export async function getMeta<T>(key: string, fallback: T): Promise<T> {
@@ -514,6 +606,10 @@ export async function replaceAll(data: {
   mistakes: Mistake[];
   topicReviews: TopicReview[];
   ducks: DuckSession[];
+  examHistory?: ExamHistory[];
+  snippets?: SavedSnippet[];
+  attempts?: ProblemAttempt[];
+  reviewLogs?: ReviewLog[];
 }): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE_NAMES, "readwrite");
@@ -535,6 +631,10 @@ export async function replaceAll(data: {
   write("mistakes", data.mistakes);
   write("topicReviews", data.topicReviews);
   write("ducks", data.ducks);
+  write("examHistory", data.examHistory ?? []);
+  write("snippets", data.snippets ?? []);
+  write("attempts", data.attempts ?? []);
+  write("reviewLogs", data.reviewLogs ?? []);
   await txDone(tx);
   cache.clear();
 }
@@ -553,6 +653,10 @@ export async function dumpAll(): Promise<{
   mistakes: Mistake[];
   topicReviews: TopicReview[];
   ducks: DuckSession[];
+  examHistory: ExamHistory[];
+  snippets: SavedSnippet[];
+  attempts: ProblemAttempt[];
+  reviewLogs: ReviewLog[];
 }> {
   return {
     subjects: await getAll("subjects"),
@@ -568,5 +672,14 @@ export async function dumpAll(): Promise<{
     mistakes: await getAll("mistakes"),
     topicReviews: await getAll("topicReviews"),
     ducks: await getAll("ducks"),
+    examHistory: await getAll("examHistory"),
+    snippets: await getAll("snippets"),
+    attempts: await getAll("attempts"),
+    reviewLogs: await getAll("reviewLogs"),
   };
 }
+
+export function getRecordByKey(store: StoreName, key: string): Promise<unknown> {
+  return getOne(store, key);
+}
+

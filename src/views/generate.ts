@@ -1,11 +1,13 @@
 import { selectHtml } from "../controls";
+import { computeHinglishCoverage } from "../coverage";
 import { listSubjects } from "../db";
 import { getLang, t } from "../i18n";
+import { barHtml } from "../progress";
 import { WRITING_RULES } from "../writing";
 import { esc } from "../util";
 
 export async function renderGenerate(): Promise<string> {
-  const subjects = await listSubjects();
+  const [subjects, coverage] = await Promise.all([listSubjects(), computeHinglishCoverage(24)]);
   const lang = getLang();
   return `
     <p class="kicker">${t("generateKicker")}</p>
@@ -30,6 +32,34 @@ export async function renderGenerate(): Promise<string> {
       <p class="hint">${t("generateHint")}</p>
     </form>
     <div data-generate-result></div>
+
+    <section class="block">
+      <p class="k">// hinglish pair coverage</p>
+      <div class="row-head">
+        <h2>${coverage.covered} / ${coverage.totalTopics} topics paired (${coverage.percent}%)</h2>
+        ${
+          coverage.missing.length
+            ? `<button class="ghost" type="button" data-batch-hinglish>Batch generate missing (${Math.min(5, coverage.missing.length)})</button>`
+            : ""
+        }
+      </div>
+      <div class="fp" style="border:1px solid var(--ink);margin-top:12px">${barHtml({ done: coverage.covered, total: coverage.totalTopics, percent: coverage.percent }, true)} <b>${coverage.percent}%</b></div>
+      <div data-batch-status class="hint" style="margin-top:10px"></div>
+      ${
+        coverage.missing.length
+          ? `<ul class="list">${coverage.missing
+              .map(
+                (m, i) => `
+              <li class="row">
+                <span class="num">${String(i + 1).padStart(2, "0")}</span>
+                <span><b>${esc(m.topic.title)}</b><div class="muted">${esc(m.subject.name)} / ${esc(m.chapter.name)}</div></span>
+                <button class="mini" type="button" data-gen-pair="${esc(m.topic.id)}">Generate HI</button>
+              </li>`,
+              )
+              .join("")}</ul>`
+          : `<div class="empty">Every indexed topic has a paired Hinglish version.</div>`
+      }
+    </section>
   `;
 }
 

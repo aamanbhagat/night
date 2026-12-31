@@ -1,10 +1,18 @@
 import { t } from "../i18n";
 import { accuracySummary, shakyTopics } from "../accuracy";
+import { collectClozeCards } from "../cloze";
 import { getItem, listItems, listMistakes, listReviews, listStats, listSubjects } from "../db";
 import { renderInline, renderMarkdown } from "../markdown";
-import { isDue } from "../srs";
+import { dailyCaps, reviewedTodayCount } from "../revision";
+import { cardRetrievability, isDue, isLeech, previewIntervals } from "../srs";
 import type { FlashPayload, Item, QuizPayload } from "../types";
 import { esc } from "../util";
+
+let overrideCardCap = false;
+
+export function allowExtraCards(): void {
+  overrideCardCap = true;
+}
 
 export async function dueFlashcards(): Promise<Item[]> {
   const items = (await listItems()).filter((item) => item.type === "flash");
@@ -14,23 +22,39 @@ export async function dueFlashcards(): Promise<Item[]> {
 }
 
 export async function renderPractice(): Promise<string> {
-  const due = await dueFlashcards();
-  const stats = await listStats();
+  const [due, stats, subjects, allItems, accuracy, shaky, allMistakes, reviews, caps, doneToday] = await Promise.all([
+    dueFlashcards(),
+    listStats(),
+    listSubjects(),
+    listItems(),
+    accuracySummary(),
+    shakyTopics(),
+    listMistakes(),
+    listReviews(),
+    dailyCaps(),
+    reviewedTodayCount("flash"),
+  ]);
   const weak = stats.filter((stat) => stat.lastWrong || stat.wrong > stat.right);
-  const subjects = await listSubjects();
-  const quizzes = (await listItems()).filter((item) => item.type === "quiz");
-  const accuracy = await accuracySummary();
-  const shaky = await shakyTopics();
-  const mistakes = (await listMistakes()).filter((mistake) => !mistake.resolved);
+  const quizzes = allItems.filter((item) => item.type === "quiz");
+  const mistakes = allMistakes.filter((mistake) => !mistake.resolved);
+  const clozeCount = collectClozeCards(allItems).length;
+  const leechCount = reviews.filter((r) => isLeech(r)).length;
 
   return `
     <p class="kicker">${t("practiceKicker")}</p>
     <h1>${t("practiceTitle")}</h1>
     <p class="sub">${t("practiceSub")}</p>
+    <div class="actions">
+      <a class="ghost" href="/practice/exam">Mock exam builder</a>
+      <a class="ghost" href="/practice/cloze">Cloze &amp; formulas (${clozeCount})</a>
+      <a class="ghost" href="/stats">Analytics &amp; FSRS forecast</a>
+      <a class="ghost" href="/graph">Concept graph</a>
+      <a class="ghost" href="/cheatsheet">Cheat sheet</a>
+    </div>
     <ul class="feats">
       <li><span class="n">01</span><h3>${t("quizAccuracyTitle")}</h3><p>${accuracy.accuracy}% · ${accuracy.quizRight} right · ${accuracy.quizWrong} wrong</p></li>
-      <li><span class="n">02</span><h3>${t("recallRatings")}</h3><p>${accuracy.solid} solid · ${accuracy.shaky} shaky · ${accuracy.guessed} guessed</p></li>
-      <li><span class="n">03</span><h3>${t("dueFlashcards")}</h3><p>${due.length} waiting.</p><div class="actions"><a class="hotbtn" href="/practice/review">${t("reviewDue")}</a></div></li>
+      <li><span class="n">02</span><h3>${t("recallRatings")}</h3><p>${accuracy.solid} solid · ${accuracy.shaky} shaky · ${accuracy.guessed} guessed · ${leechCount} leeches</p></li>
+      <li><span class="n">03</span><h3>${t("dueFlashcards")} (FSRS)</h3><p>${due.length} waiting · ${doneToday}/${caps.cards} daily cap done</p><div class="actions"><a class="hotbtn" href="/practice/review">${t("reviewDue")}</a></div></li>
       <li><span class="n">04</span><h3>${t("mixedQuiz")}</h3><p>${quizzes.length} questions · ${subjects.length} subjects</p><div class="actions"><a class="ghost" href="/practice/quiz/all">${t("startMixed")}</a></div></li>
     </ul>
 
@@ -106,32 +130,56 @@ export async function renderPractice(): Promise<string> {
 }
 
 export async function renderReview(): Promise<string> {
-  const due = await dueFlashcards();
+  const [due, caps, doneToday, reviews] = await Promise.all([
+    dueFlashcards(),
+    dailyCaps(),
+    reviewedTodayCount("flash"),
+    listReviews(),
+  ]);
+  if (!overrideCardCap && doneToday >= caps.cards && due.length) {
+    return `
+      <p class="kicker">// practice / review · daily cap reached</p>
+      <h1>${doneToday} / ${caps.cards} cards done today.</h1>
+      <p class="sub">${due.length} more card${due.length === 1 ? "" : "s"} waiting in the queue.</p>
+      <div class="actions">
+        <button class="hotbtn" type="button" data-override-card-cap>Review extra cards</button>
+        <a class="ghost" href="/stats">See 30-day load</a>
+      </div>
+    `;
+  }
   const item = due[0];
   if (!item) {
     return `
       <p class="kicker">// practice / review</p>
       <h1>No cards due.</h1>
-      <p class="sub">Add flashcards to a chapter, or come back when the next interval lands.</p>
-      <div class="cta"><a class="open" href="/practice"><span>Back to practice</span><span>→</span></a></div>
+      <p class="sub">Add flashcards to a chapter, or try cloze &amp; formula masking.</p>
+      <div class="actions">
+        <a class="hotbtn" href="/practice/cloze">Practice cloze →</a>
+        <a class="ghost" href="/practice">Back to practice</a>
+      </div>
     `;
   }
+  const review = reviews.find((r) => r.itemId === item.id);
+  const intervals = previewIntervals(review);
+  const leech = isLeech(review);
+  const ret = review ? cardRetrievability(review) : 0;
   const payload = item.payload as FlashPayload;
   return `
-    <p class="kicker">// practice / review · ${due.length} due</p>
+    <p class="kicker">// practice / review · ${due.length} due · ${doneToday}/${caps.cards} today${ret ? ` · ${ret}% R` : ""}${leech ? " · LEECH" : ""}</p>
     <h1>${esc(item.title)}</h1>
     <div class="panel flash" data-flash data-review="${item.id}">
       <div>
-        <div class="side">front · click to flip</div>
+        <div class="side">front · click or press Space to flip</div>
         <div class="prose" data-flash-face>${renderInline(payload.front || "empty")}</div>
       </div>
     </div>
     <div class="actions" data-grade hidden>
-      <button class="mini" type="button" data-grade-card="again">again</button>
-      <button class="mini" type="button" data-grade-card="hard">hard</button>
-      <button class="hotbtn" type="button" data-grade-card="good">good</button>
-      <button class="mini" type="button" data-grade-card="easy">easy</button>
+      <button class="mini" type="button" data-grade-card="again">[1] again · ${intervals.again}</button>
+      <button class="mini" type="button" data-grade-card="hard">[2] hard · ${intervals.hard}</button>
+      <button class="hotbtn" type="button" data-grade-card="good">[3] good · ${intervals.good}</button>
+      <button class="mini" type="button" data-grade-card="easy">[4] easy · ${intervals.easy}</button>
     </div>
+    <p class="hint">Keyboard: <b>Space</b> flips · <b>1–4</b> grades under FSRS.</p>
   `;
 }
 

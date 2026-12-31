@@ -37,6 +37,9 @@ function Chrome({ path, children }: { path: string; children: React.ReactNode })
           <a href="/practice" aria-current={current(path, "/practice")}>
             accuracy
           </a>
+          <a href="/stats" aria-current={current(path, "/stats")}>
+            stats
+          </a>
           <a href="/plan" aria-current={current(path, "/plan")}>
             timetable
           </a>
@@ -55,6 +58,8 @@ function Chrome({ path, children }: { path: string; children: React.ReactNode })
           <a href="/backup" aria-current={current(path, "/backup")}>
             backup
           </a>
+          <button type="button" className="mini">⌘K</button>
+          <button type="button" className="mini">☾ dark</button>
           <span className="lang">
             <button type="button" className="mini">
               English
@@ -73,6 +78,9 @@ function Chrome({ path, children }: { path: string; children: React.ReactNode })
         <span>© night · local only</span>
         <nav aria-label="Footer">
           <a href="/">desk</a>
+          <a href="/stats">stats</a>
+          <a href="/graph">graph</a>
+          <a href="/cheatsheet">cheatsheet</a>
           <a href="/practice">practice</a>
           <a href="/play">playground</a>
           <a href="/backup">backup</a>
