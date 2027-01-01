@@ -318,6 +318,10 @@ export async function saveItem(item: Item): Promise<void> {
   await putOne("items", item);
 }
 
+export async function saveItemLocalOnly(item: Item): Promise<void> {
+  await putOne("items", item, false);
+}
+
 export async function addItem(
   chapterId: string,
   type: ItemType,

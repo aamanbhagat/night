@@ -1,17 +1,34 @@
 rules_version = '2';
 
 // Assumed Data Model:
+//   Collection sharedContent (ID: {store}_{sha256_40hex}) ->
+//     store: string (required, immutable, enum of 4 content stores: subjects, chapters, items, files)
+//     recordKey: string (required, immutable, size 1..256)
+//     payload: map (required, strict per-store & per-item-type schema; primary key == recordKey;
+//                   items.payload.done == false; files are metadata-only external == true, data == '')
+//     updatedBy: string (required, == request.auth.uid on create/update, size 1..128)
+//     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
+//   Collection sharedFileChunks (ID: {sha256_24hex}_{index}) ->
+//     updatedBy: string (required, == request.auth.uid on create/update, size 1..128)
+//     fileId: string (required, immutable, matches ^[a-zA-Z0-9._-]+$, not '.' or '..', size 1..128)
+//     index: int (required, immutable, 0..18, < total)
+//     total: int (required, 1..19; mutable so replacing a file with a new chunk count works)
+//     name: string (required, size 1..256)
+//     mime: string (required, strict type/subtype + optional k=v params, size 3..128)
+//     size: int (required, 0..6291456)
+//     data: string (required, base64 chunk, size <= 450000)
+//     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
 //   Collection deskRecords (ID: {ownerId}_{store}_{sha256_40hex}) ->
 //     ownerId: string (required, immutable, == request.auth.uid, size 1..128)
-//     store: string (required, immutable, enum of 17 study desk store names)
+//     store: string (required, immutable, enum of 13 personal study progress store names)
 //     recordKey: string (required, immutable, size 1..256; != 'deskRevision' for meta)
-//     payload: map (required, strict per-store & per-item-type schema, primary key == recordKey, size bounds)
+//     payload: map (required, strict per-store schema, primary key == recordKey, size bounds)
 //     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
-//   Collection deskFileChunks (ID: {ownerId}_{sha256_24hex}_{index}) ->
+//   Collection deskFileChunks (legacy, ID: {ownerId}_{sha256_24hex}_{index}) ->
 //     ownerId: string (required, immutable, == request.auth.uid, size 1..128)
 //     fileId: string (required, immutable, matches ^[a-zA-Z0-9._-]+$, not '.' or '..', size 1..128)
 //     index: int (required, immutable, 0..18, < total)
-//     total: int (required, immutable, 1..19)
+//     total: int (required, 1..19; mutable so replacing a file with a new chunk count works)
 //     name: string (required, size 1..256)
 //     mime: string (required, strict type/subtype + optional k=v params, size 3..128)
 //     size: int (required, 0..6291456)
@@ -19,19 +36,30 @@ rules_version = '2';
 //     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
 //
 // Access Matrix:
-//   Collection deskRecords ->
+//   Collection sharedContent (collaborative wiki — public read, any verified Google user writes) ->
+//     get, list: public (if true)
+//     create: authenticated verified Google user (updatedBy == request.auth.uid, valid schema, doc ID {store}_{40hex})
+//     update: authenticated verified Google user (updatedBy == request.auth.uid, store/recordKey immutable, valid schema)
+//     delete: authenticated verified Google user
+//   Collection sharedFileChunks (shared attachments — direct get only, no list) ->
+//     get: public (if true)
+//     list: denied (if false)
+//     create: authenticated verified Google user (updatedBy == request.auth.uid, valid schema, doc ID {24hex}_{index})
+//     update: authenticated verified Google user (updatedBy == request.auth.uid, fileId/index immutable, valid schema)
+//     delete: authenticated verified Google user
+//   Collection deskRecords (private per-user progress) ->
 //     get: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
 //     list: authenticated owner (where ownerId == request.auth.uid)
-//     create: authenticated owner (ownerId == request.auth.uid, valid schema, doc ID {uid}_{store}_{40hex})
-//     update: authenticated owner (ownerId/store/recordKey immutable, valid schema, doc ID matches)
+//     create: authenticated owner (ownerId == request.auth.uid, personal store, valid schema, doc ID {uid}_{store}_{40hex})
+//     update: authenticated owner (ownerId/store/recordKey immutable, personal store, valid schema, doc ID matches)
 //     delete: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
-//   Collection deskFileChunks ->
+//   Collection deskFileChunks (legacy owner-only attachments) ->
 //     get: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
 //     list: authenticated owner (where ownerId == request.auth.uid)
 //     create: authenticated owner (ownerId == request.auth.uid, valid schema, doc ID {uid}_{24hex}_{index})
 //     update: authenticated owner (ownerId/fileId/index/total immutable, valid schema, doc ID matches)
 //     delete: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
-//   All other paths -> denied by default.
+//   All other paths (including mcpOAuthClients, mcpOAuthCodes, mcpOAuthTokens) -> denied by default.
 //
 // Note: Firestore Rules CEL cannot iterate arbitrary-length lists (e.g. meta.value,
 // ducks.messages, examHistory.weakItemIds, quiz.choices); those are bounded by list
@@ -41,7 +69,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true;
     }
 
     function isDocOwner() {
@@ -148,15 +178,27 @@ service cloud.firestore {
           && isOptStr(m[key], 'followUp', 4000));
     }
 
-    function isValidStore(store) {
+    function hasSharedDocIdFormat(docId, store) {
+      return docId.size() == store.size() + 1 + 40
+        && docId[0 : store.size() + 1] == store + '_'
+        && docId[docId.size() - 40 : docId.size()].matches('^[a-f0-9]{40}$');
+    }
+
+    function hasSharedChunkDocIdFormat(docId, index) {
+      return docId.size() == 25 + string(index).size()
+        && docId[0 : 24].matches('^[a-f0-9]{24}$')
+        && docId[docId.size() - string(index).size() - 1 : docId.size()] == '_' + string(index);
+    }
+
+    function isContentStore(store) {
+      return store in ['subjects', 'chapters', 'items', 'files'];
+    }
+
+    function isPersonalStore(store) {
       return store in [
-        'subjects',
-        'chapters',
-        'items',
         'reviews',
         'sessions',
         'plan',
-        'files',
         'stats',
         'meta',
         'marks',
@@ -168,6 +210,10 @@ service cloud.firestore {
         'attempts',
         'reviewLogs'
       ];
+    }
+
+    function isValidStore(store) {
+      return isPersonalStore(store);
     }
 
     function isValidItemPayload(type, p) {
@@ -195,7 +241,9 @@ service cloud.firestore {
           && isStr(p, 'prompt', 20000) && isStr(p, 'solution', 40000))
         || (type == 'file'
           && p.keys().hasAll(['fileId', 'filename', 'mime', 'size']) && p.keys().hasOnly(['fileId', 'filename', 'mime', 'size'])
-          && isStr(p, 'fileId', 128) && isStr(p, 'filename', 256)
+          && isStr(p, 'fileId', 128)
+          && (p.fileId == '' || (!(p.fileId in ['.', '..']) && p.fileId.matches('^[a-zA-Z0-9._-]+$')))
+          && isStr(p, 'filename', 256)
           && (p.mime == '' || isValidMime(p.mime))
           && isNonNegInt(p.size) && p.size <= 6291456)
         || (type == 'topic'
@@ -227,14 +275,14 @@ service cloud.firestore {
           && p.keys().hasOnly(['id', 'chapterId', 'type', 'title', 'order', 'done', 'createdAt', 'updatedAt', 'payload', 'lang', 'pairKey'])
           && p.id == k
           && isStr(p, 'chapterId', 128)
-          && isStr(p, 'title', 500)
+          && isStr(p, 'title', 2000)
           && isNum(p.order)
           && p.done is bool
           && isNum(p.createdAt)
           && isNum(p.updatedAt)
           && isValidItemPayload(p.type, p.payload)
           && (!('lang' in p) || p.lang == null || p.lang in ['en', 'hi'])
-          && isOptStr(p, 'pairKey', 200))
+          && isOptStr(p, 'pairKey', 2200))
         || (store == 'reviews'
           && p.keys().hasAll(['itemId', 'due', 'interval', 'ease', 'reps'])
           && p.keys().hasOnly(['itemId', 'due', 'interval', 'ease', 'reps', 'stability', 'difficulty', 'lapses', 'state', 'lastReview', 'updatedAt'])
@@ -263,7 +311,7 @@ service cloud.firestore {
           && p.keys().hasAll(['id', 'name', 'mime'])
           && p.keys().hasOnly(['id', 'name', 'mime', 'size', 'external', 'data'])
           && p.id == k
-          && isStr(p, 'name', 256)
+          && isStr(p, 'name', 256) && p.name.size() > 0
           && isValidMime(p.mime)
           && isOptNonNegInt(p, 'size') && isOptBool(p, 'external') && isOptStr(p, 'data', 200))
         || (store == 'stats'
@@ -292,7 +340,7 @@ service cloud.firestore {
           && p.keys().hasAll(['id', 'itemId', 'title', 'given', 'expected', 'note', 'createdAt', 'resolved'])
           && p.keys().hasOnly(['id', 'itemId', 'title', 'given', 'expected', 'note', 'createdAt', 'resolved'])
           && p.id == k
-          && isStr(p, 'itemId', 128) && isStr(p, 'title', 300) && isStr(p, 'given', 4000)
+          && isStr(p, 'itemId', 128) && isStr(p, 'title', 2000) && isStr(p, 'given', 4000)
           && isStr(p, 'expected', 4000) && isStr(p, 'note', 4000)
           && isNum(p.createdAt) && p.resolved is bool)
         || (store == 'topicReviews'
@@ -307,7 +355,7 @@ service cloud.firestore {
           && p.keys().hasAll(['id', 'itemId', 'topic', 'answer', 'createdAt', 'result', 'raw'])
           && p.keys().hasOnly(['id', 'itemId', 'topic', 'answer', 'createdAt', 'result', 'raw', 'mode', 'messages'])
           && p.id == k
-          && isStr(p, 'itemId', 128) && isStr(p, 'topic', 300) && isStr(p, 'answer', 30000)
+          && isStr(p, 'itemId', 128) && isStr(p, 'topic', 2000) && isStr(p, 'answer', 30000)
           && isNum(p.createdAt) && isOptDuckCheck(p, 'result') && isStr(p, 'raw', 40000)
           && isOptStr(p, 'mode', 24) && isOptList(p, 'messages', 100))
         || (store == 'examHistory'
@@ -388,6 +436,86 @@ service cloud.firestore {
         && isValidTimestampMs(data.updatedAt);
     }
 
+    function isValidSharedContent(data) {
+      return hasRequiredFields(['store', 'recordKey', 'payload', 'updatedBy', 'updatedAt'])
+        && hasOnlyAllowedFields(['store', 'recordKey', 'payload', 'updatedBy', 'updatedAt'])
+        && isContentStore(data.store)
+        && data.recordKey is string
+        && data.recordKey.size() > 0
+        && data.recordKey.size() <= 256
+        && data.updatedBy is string
+        && data.updatedBy.size() > 0
+        && data.updatedBy.size() <= 128
+        && data.payload is map
+        && isValidPayloadForStore(data.store, data.recordKey, data.payload)
+        && (data.store != 'items' || data.payload.done == false)
+        && (data.store != 'files' || (data.payload.get('external', false) == true && data.payload.get('data', '') == ''))
+        && isValidTimestampMs(data.updatedAt);
+    }
+
+    function isValidSharedFileChunk(data) {
+      return hasRequiredFields(['updatedBy', 'fileId', 'index', 'total', 'name', 'mime', 'size', 'data', 'updatedAt'])
+        && hasOnlyAllowedFields(['updatedBy', 'fileId', 'index', 'total', 'name', 'mime', 'size', 'data', 'updatedAt'])
+        && data.updatedBy is string
+        && data.updatedBy.size() > 0
+        && data.updatedBy.size() <= 128
+        && data.fileId is string
+        && data.fileId.size() > 0
+        && data.fileId.size() <= 128
+        && !(data.fileId in ['.', '..'])
+        && data.fileId.matches('^[a-zA-Z0-9._-]+$')
+        && data.index is int
+        && data.index >= 0
+        && data.index < 19
+        && data.total is int
+        && data.total >= 1
+        && data.total <= 19
+        && data.index < data.total
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 256
+        && isValidMime(data.mime)
+        && data.size is int
+        && data.size >= 0
+        && data.size <= 6291456
+        && data.data is string
+        && data.data.size() <= 450000
+        && isValidTimestampMs(data.updatedAt);
+    }
+
+    // Collaborative study content (subjects, chapters, items, file metadata):
+    // publicly readable so anyone can browse before signing in; any signed-in
+    // user can create, edit, or delete.
+    match /sharedContent/{docId} {
+      allow get, list: if true;
+      allow create: if isAuthenticated()
+        && request.resource.data.updatedBy == request.auth.uid
+        && isValidSharedContent(request.resource.data)
+        && hasSharedDocIdFormat(docId, request.resource.data.store);
+      allow update: if isAuthenticated()
+        && request.resource.data.updatedBy == request.auth.uid
+        && areImmutableFieldsUnchanged(['store', 'recordKey'])
+        && isValidSharedContent(request.resource.data)
+        && hasSharedDocIdFormat(docId, request.resource.data.store);
+      allow delete: if isAuthenticated();
+    }
+
+    // Shared attachment chunks: direct get by deterministic ID only (no list).
+    match /sharedFileChunks/{chunkId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && request.resource.data.updatedBy == request.auth.uid
+        && isValidSharedFileChunk(request.resource.data)
+        && hasSharedChunkDocIdFormat(chunkId, request.resource.data.index);
+      allow update: if isAuthenticated()
+        && request.resource.data.updatedBy == request.auth.uid
+        && areImmutableFieldsUnchanged(['fileId', 'index'])
+        && isValidSharedFileChunk(request.resource.data)
+        && hasSharedChunkDocIdFormat(chunkId, request.resource.data.index);
+      allow delete: if isAuthenticated();
+    }
+
     match /deskRecords/{recordId} {
       allow get: if (resource == null && hasCallerPrefix(recordId)) || isDocOwner();
       allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
@@ -408,7 +536,7 @@ service cloud.firestore {
         && isValidDeskFileChunk(request.resource.data)
         && hasChunkDocIdFormat(chunkId, request.resource.data.index);
       allow update: if isDocOwner()
-        && areImmutableFieldsUnchanged(['ownerId', 'fileId', 'index', 'total'])
+        && areImmutableFieldsUnchanged(['ownerId', 'fileId', 'index'])
         && isValidDeskFileChunk(request.resource.data)
         && hasChunkDocIdFormat(chunkId, request.resource.data.index);
       allow delete: if (resource == null && hasCallerPrefix(chunkId)) || isDocOwner();

@@ -18,8 +18,27 @@ export const ALLOWED_STORES = [
   "reviewLogs",
 ] as const;
 
+export const CONTENT_STORES = ["subjects", "chapters", "items", "files"] as const;
+export const PERSONAL_STORES = [
+  "reviews",
+  "sessions",
+  "plan",
+  "stats",
+  "meta",
+  "marks",
+  "mistakes",
+  "topicReviews",
+  "ducks",
+  "examHistory",
+  "snippets",
+  "attempts",
+  "reviewLogs",
+] as const;
+
 export type StoreKey = (typeof ALLOWED_STORES)[number];
 export const ALLOWED_STORE_SET = new Set<string>(ALLOWED_STORES);
+export const CONTENT_STORE_SET = new Set<string>(CONTENT_STORES);
+export const PERSONAL_STORE_SET = new Set<string>(PERSONAL_STORES);
 export const MIME_RE = /^[a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+(; *[a-zA-Z0-9.+_-]+=[a-zA-Z0-9.+_-]+)*$/;
 export const FILE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
@@ -121,6 +140,7 @@ function isValidItemPayload(type: unknown, p: unknown): boolean {
         hasAll(p, ["fileId", "filename", "mime", "size"]) &&
         hasOnly(p, ["fileId", "filename", "mime", "size"]) &&
         isStr(p, "fileId", 128) &&
+        (p.fileId === "" || (p.fileId !== "." && p.fileId !== ".." && FILE_ID_RE.test(p.fileId as string))) &&
         isStr(p, "filename", 256) &&
         (p.mime === "" || isValidMime(p.mime)) &&
         isNonNegInt(p.size) && (p.size as number) <= MAX_FILE_SIZE
@@ -144,11 +164,11 @@ export function isValidStoreRecord(store: string, key: string, p: unknown): bool
         hasAll(p, ["id", "chapterId", "type", "title", "order", "done", "createdAt", "updatedAt", "payload"]) &&
         hasOnly(p, ["id", "chapterId", "type", "title", "order", "done", "createdAt", "updatedAt", "payload", "lang", "pairKey"]) &&
         p.id === key &&
-        isStr(p, "chapterId", 128) && isStr(p, "title", 500) && isNum(p.order) &&
+        isStr(p, "chapterId", 128) && isStr(p, "title", 2000) && isNum(p.order) &&
         typeof p.done === "boolean" && isNum(p.createdAt) && isNum(p.updatedAt) &&
         isValidItemPayload(p.type, p.payload) &&
         (!("lang" in p) || p.lang === null || p.lang === "en" || p.lang === "hi") &&
-        isOptStr(p, "pairKey", 200)
+        isOptStr(p, "pairKey", 2200)
       );
     case "reviews":
     case "topicReviews":
@@ -182,9 +202,9 @@ export function isValidStoreRecord(store: string, key: string, p: unknown): bool
     case "marks":
       return hasAll(p, ["itemId", "confidence", "at"]) && hasOnly(p, ["itemId", "confidence", "at"]) && p.itemId === key && ["solid", "shaky", "guessed"].includes(String(p.confidence)) && isNum(p.at);
     case "mistakes":
-      return hasAll(p, ["id", "itemId", "title", "given", "expected", "note", "createdAt", "resolved"]) && hasOnly(p, ["id", "itemId", "title", "given", "expected", "note", "createdAt", "resolved"]) && p.id === key && isStr(p, "itemId", 128) && isStr(p, "title", 300) && isStr(p, "given", 4000) && isStr(p, "expected", 4000) && isStr(p, "note", 4000) && isNum(p.createdAt) && typeof p.resolved === "boolean";
+      return hasAll(p, ["id", "itemId", "title", "given", "expected", "note", "createdAt", "resolved"]) && hasOnly(p, ["id", "itemId", "title", "given", "expected", "note", "createdAt", "resolved"]) && p.id === key && isStr(p, "itemId", 128) && isStr(p, "title", 2000) && isStr(p, "given", 4000) && isStr(p, "expected", 4000) && isStr(p, "note", 4000) && isNum(p.createdAt) && typeof p.resolved === "boolean";
     case "ducks":
-      return hasAll(p, ["id", "itemId", "topic", "answer", "createdAt", "result", "raw"]) && hasOnly(p, ["id", "itemId", "topic", "answer", "createdAt", "result", "raw", "mode", "messages"]) && p.id === key && isStr(p, "itemId", 128) && isStr(p, "topic", 300) && isStr(p, "answer", 30_000) && isNum(p.createdAt) && isOptDuckCheck(p, "result") && isStr(p, "raw", 40_000) && isOptStr(p, "mode", 24) && (!("messages" in p) || p.messages === null || (Array.isArray(p.messages) && p.messages.length <= 100));
+      return hasAll(p, ["id", "itemId", "topic", "answer", "createdAt", "result", "raw"]) && hasOnly(p, ["id", "itemId", "topic", "answer", "createdAt", "result", "raw", "mode", "messages"]) && p.id === key && isStr(p, "itemId", 128) && isStr(p, "topic", 2000) && isStr(p, "answer", 30_000) && isNum(p.createdAt) && isOptDuckCheck(p, "result") && isStr(p, "raw", 40_000) && isOptStr(p, "mode", 24) && (!("messages" in p) || p.messages === null || (Array.isArray(p.messages) && p.messages.length <= 100));
     case "examHistory":
       return hasAll(p, ["id", "scope", "label", "right", "total", "accuracy", "durationSec", "completedAt", "weakItemIds", "weakTopics"]) && hasOnly(p, ["id", "scope", "label", "right", "total", "accuracy", "durationSec", "completedAt", "weakItemIds", "weakTopics"]) && p.id === key && isStr(p, "scope", 128) && isStr(p, "label", 200) && isNonNegInt(p.right) && isNonNegInt(p.total) && isNum(p.accuracy) && isNum(p.durationSec) && isNum(p.completedAt) && Array.isArray(p.weakItemIds) && p.weakItemIds.length <= 200 && Array.isArray(p.weakTopics) && p.weakTopics.length <= 200;
     case "snippets":

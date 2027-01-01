@@ -1,15 +1,28 @@
 import { createHash } from "node:crypto";
-import type { BackupBundle } from "../types";
+import type { BackupBundle, Mark } from "../types";
 import type { DeskDelta, DeskFile } from "./desk-store";
-import { ALLOWED_STORES, ALLOWED_STORE_SET, FILE_ID_RE, MIME_RE, isValidStoreRecord, type StoreKey } from "./desk-validate";
+import {
+  ALLOWED_STORES,
+  ALLOWED_STORE_SET,
+  CONTENT_STORE_SET,
+  FILE_ID_RE,
+  MIME_RE,
+  PERSONAL_STORE_SET,
+  isValidStoreRecord,
+  type StoreKey,
+} from "./desk-validate";
 import { adminDb } from "./firebase-admin";
+
+const SHARED_COL = "sharedContent";
+const PERSONAL_COL = "deskRecords";
+const SHARED_CHUNKS_COL = "sharedFileChunks";
 
 const CHUNK_CHARS = 450_000;
 const MAX_FILE_BYTES = 6 * 1024 * 1024;
 const MAX_CHUNKS = 19;
 const MAX_DOC_BYTES = 900_000;
 const MAX_BATCH_BYTES = 7_000_000;
-const MAX_RECORDS_PER_REQUEST = 5000;
+const MAX_RECORDS_PER_REQUEST = 20000;
 
 function keyFieldFor(store: string): string {
   if (store === "meta" || store === "attempts") return "key";
@@ -33,16 +46,39 @@ function sha256Hex(value: string, length: number): string {
   return createHash("sha256").update(value).digest("hex").slice(0, length);
 }
 
-function recordDocId(uid: string, store: string, recordKey: string): string {
+function personalDocId(uid: string, store: string, recordKey: string): string {
   return `${uid}_${store}_${sha256Hex(recordKey, 40)}`;
 }
 
-function chunkDocId(uid: string, fileId: string, index: number): string {
-  return `${uid}_${sha256Hex(fileId, 24)}_${index}`;
+function sharedDocId(store: string, recordKey: string): string {
+  return `${store}_${sha256Hex(recordKey, 40)}`;
+}
+
+function sharedChunkId(fileId: string, index: number): string {
+  return `${sha256Hex(fileId, 24)}_${index}`;
 }
 
 function stripUndefined(value: unknown): Record<string, unknown> {
   return JSON.parse(JSON.stringify(value ?? {})) as Record<string, unknown>;
+}
+
+function normalizeSharedPayload(store: string, row: Record<string, unknown>): Record<string, unknown> {
+  if (store === "files") {
+    return {
+      id: row.id,
+      name: String(row.name ?? row.id).slice(0, 256),
+      mime: safeMimeType(String(row.mime ?? "")),
+      size: typeof row.size === "number" ? Math.max(0, Math.floor(row.size)) : 0,
+      external: true,
+      data: "",
+    };
+  }
+  const clean = stripUndefined(row);
+  if (store === "items") {
+    // Keep completion personal via each user's private marks store.
+    clean.done = false;
+  }
+  return clean;
 }
 
 async function commitOpsInChunks(
@@ -93,23 +129,54 @@ function emptyBundle(): BackupBundle {
   };
 }
 
-export async function readUserDesk(uid: string): Promise<DeskFile> {
-  const snap = await adminDb.collection("deskRecords").where("ownerId", "==", uid).limit(MAX_RECORDS_PER_REQUEST).get();
-  const bundle = emptyBundle() as unknown as Record<string, unknown[]>;
+export async function readSharedContent(): Promise<{
+  revision: number;
+  subjects: BackupBundle["subjects"];
+  chapters: BackupBundle["chapters"];
+  items: BackupBundle["items"];
+  files: BackupBundle["files"];
+}> {
+  const snap = await adminDb.collection(SHARED_COL).limit(MAX_RECORDS_PER_REQUEST).get();
+  const out = {
+    subjects: [] as BackupBundle["subjects"],
+    chapters: [] as BackupBundle["chapters"],
+    items: [] as BackupBundle["items"],
+    files: [] as BackupBundle["files"],
+  };
   let maxUpdatedAt = 0;
-
   for (const doc of snap.docs) {
-    const data = doc.data() as {
-      store?: string;
-      payload?: Record<string, unknown>;
-      updatedAt?: number;
-    };
-    if (!data.store || !ALLOWED_STORE_SET.has(data.store) || !data.payload) continue;
-    bundle[data.store].push(data.payload);
-    if (typeof data.updatedAt === "number" && data.updatedAt > maxUpdatedAt) {
-      maxUpdatedAt = data.updatedAt;
-    }
+    const data = doc.data() as { store?: string; payload?: Record<string, unknown>; updatedAt?: number };
+    if (!data.store || !CONTENT_STORE_SET.has(data.store) || !data.payload) continue;
+    (out[data.store as keyof typeof out] as unknown[]).push(data.payload);
+    if (typeof data.updatedAt === "number" && data.updatedAt > maxUpdatedAt) maxUpdatedAt = data.updatedAt;
   }
+  return { revision: maxUpdatedAt, ...out };
+}
+
+export async function readUserDesk(uid: string): Promise<DeskFile> {
+  const [shared, personalSnap] = await Promise.all([
+    readSharedContent(),
+    adminDb.collection(PERSONAL_COL).where("ownerId", "==", uid).limit(MAX_RECORDS_PER_REQUEST).get(),
+  ]);
+
+  const bundle = emptyBundle() as unknown as Record<string, unknown[]>;
+  bundle.subjects = shared.subjects;
+  bundle.chapters = shared.chapters;
+  bundle.files = shared.files;
+
+  let maxUpdatedAt = shared.revision;
+  for (const doc of personalSnap.docs) {
+    const data = doc.data() as { store?: string; payload?: Record<string, unknown>; updatedAt?: number };
+    if (!data.store || !PERSONAL_STORE_SET.has(data.store) || !data.payload) continue;
+    bundle[data.store].push(data.payload);
+    if (typeof data.updatedAt === "number" && data.updatedAt > maxUpdatedAt) maxUpdatedAt = data.updatedAt;
+  }
+
+  // Hydrate personal completion status onto shared items from this user's private marks.
+  const solidIds = new Set(
+    (bundle.marks as Mark[]).filter((m) => m.confidence === "solid").map((m) => m.itemId),
+  );
+  bundle.items = shared.items.map((item) => ({ ...item, done: solidIds.has(item.id) }));
 
   return {
     revision: maxUpdatedAt,
@@ -119,9 +186,16 @@ export async function readUserDesk(uid: string): Promise<DeskFile> {
 }
 
 export async function readUserDeskRevision(uid: string): Promise<{ revision: number; updatedAt: number }> {
-  const snap = await adminDb.collection("deskRecords").where("ownerId", "==", uid).select("updatedAt").limit(MAX_RECORDS_PER_REQUEST).get();
+  const [sharedSnap, personalSnap] = await Promise.all([
+    adminDb.collection(SHARED_COL).select("updatedAt").limit(MAX_RECORDS_PER_REQUEST).get(),
+    adminDb.collection(PERSONAL_COL).where("ownerId", "==", uid).select("updatedAt").limit(MAX_RECORDS_PER_REQUEST).get(),
+  ]);
   let maxUpdatedAt = 0;
-  for (const doc of snap.docs) {
+  for (const doc of sharedSnap.docs) {
+    const t = doc.get("updatedAt");
+    if (typeof t === "number" && t > maxUpdatedAt) maxUpdatedAt = t;
+  }
+  for (const doc of personalSnap.docs) {
     const t = doc.get("updatedAt");
     if (typeof t === "number" && t > maxUpdatedAt) maxUpdatedAt = t;
   }
@@ -138,13 +212,14 @@ export async function commitUserDesk(
     return { ok: false, desk: current, error: "Desk changed elsewhere." };
   }
   const currentItems = current.bundle.items.length;
-  const nextItems = bundle.items?.length ?? 0;
-  if (currentItems >= 1000 && nextItems < currentItems * 0.8) {
-    return { ok: false, desk: current, error: "Refusing to replace the desk with a much smaller copy." };
+  const nextItems = Array.isArray(bundle.items) ? bundle.items.length : 0;
+  if (currentItems >= 100 && nextItems < currentItems * 0.8) {
+    return { ok: false, desk: current, error: "Refusing to replace shared desk with a much smaller copy." };
   }
 
   const now = Math.max(Date.now(), current.revision + 1);
-  const desired = new Set<string>();
+  const desiredShared = new Set<string>();
+  const desiredPersonal = new Set<string>();
   const ops: Array<
     | { kind: "set"; ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown>; bytes: number }
     | { kind: "del"; ref: FirebaseFirestore.DocumentReference; bytes: number }
@@ -155,24 +230,15 @@ export async function commitUserDesk(
   for (const store of ALLOWED_STORES) {
     const rows = Array.isArray(source[store]) ? (source[store] as Array<Record<string, unknown>>) : [];
     const keyField = keyFieldFor(store);
+    const isShared = CONTENT_STORE_SET.has(store);
     for (const row of rows) {
       if (!row || typeof row !== "object") continue;
       recordCount += 1;
       if (recordCount > MAX_RECORDS_PER_REQUEST) throw new Error("Too many records in desk payload.");
       const recordKey = String(row[keyField] ?? "");
-      if (!recordKey || (store === "meta" && recordKey === "deskRevision")) continue;
+      if (!recordKey || (store === "meta" && (recordKey === "deskRevision" || recordKey === "deskOwnerUid"))) continue;
       if (recordKey.length > 256) throw new Error(`Record key too long in ${store}.`);
-      const payload =
-        store === "files"
-          ? {
-              id: row.id,
-              name: String(row.name ?? row.id).slice(0, 256),
-              mime: safeMimeType(String(row.mime ?? "")),
-              size: typeof row.size === "number" ? Math.max(0, Math.floor(row.size)) : 0,
-              external: true,
-              data: "",
-            }
-          : stripUndefined(row);
+      const payload = isShared ? normalizeSharedPayload(store, row) : stripUndefined(row);
       if (!isValidStoreRecord(store, recordKey, payload)) {
         throw new Error(`Invalid record schema for ${store}/${recordKey}.`);
       }
@@ -180,22 +246,37 @@ export async function commitUserDesk(
       if (bytes > MAX_DOC_BYTES) {
         throw new Error(`Record ${store}/${recordKey} exceeds maximum size.`);
       }
-      const docId = recordDocId(uid, store, recordKey);
-      desired.add(docId);
-      ops.push({
-        kind: "set",
-        ref: adminDb.collection("deskRecords").doc(docId),
-        data: { ownerId: uid, store, recordKey, payload, updatedAt: now },
-        bytes: bytes + 256,
-      });
+      if (isShared) {
+        const docId = sharedDocId(store, recordKey);
+        desiredShared.add(docId);
+        ops.push({
+          kind: "set",
+          ref: adminDb.collection(SHARED_COL).doc(docId),
+          data: { store, recordKey, payload, updatedBy: uid, updatedAt: now },
+          bytes: bytes + 256,
+        });
+      } else {
+        const docId = personalDocId(uid, store, recordKey);
+        desiredPersonal.add(docId);
+        ops.push({
+          kind: "set",
+          ref: adminDb.collection(PERSONAL_COL).doc(docId),
+          data: { ownerId: uid, store, recordKey, payload, updatedAt: now },
+          bytes: bytes + 256,
+        });
+      }
     }
   }
 
-  const existingSnap = await adminDb.collection("deskRecords").where("ownerId", "==", uid).select().limit(MAX_RECORDS_PER_REQUEST).get();
-  for (const doc of existingSnap.docs) {
-    if (!desired.has(doc.id)) {
-      ops.push({ kind: "del", ref: doc.ref, bytes: 256 });
-    }
+  const [existingSharedSnap, existingPersonalSnap] = await Promise.all([
+    adminDb.collection(SHARED_COL).select().limit(MAX_RECORDS_PER_REQUEST).get(),
+    adminDb.collection(PERSONAL_COL).where("ownerId", "==", uid).select().limit(MAX_RECORDS_PER_REQUEST).get(),
+  ]);
+  for (const doc of existingSharedSnap.docs) {
+    if (!desiredShared.has(doc.id)) ops.push({ kind: "del", ref: doc.ref, bytes: 256 });
+  }
+  for (const doc of existingPersonalSnap.docs) {
+    if (!desiredPersonal.has(doc.id)) ops.push({ kind: "del", ref: doc.ref, bytes: 256 });
   }
 
   await commitOpsInChunks(ops);
@@ -228,34 +309,30 @@ export async function applyUserDeskDelta(
 
   for (const [store, keys] of Object.entries(delta.deletes ?? {})) {
     if (!ALLOWED_STORE_SET.has(store) || !Array.isArray(keys)) continue;
+    const isShared = CONTENT_STORE_SET.has(store);
     for (const key of keys) {
       if (ops.length >= MAX_RECORDS_PER_REQUEST) throw new Error("Delta exceeds maximum operations.");
       const recordKey = String(key ?? "");
       if (!recordKey || recordKey.length > 256) continue;
-      ops.push({ kind: "del", ref: adminDb.collection("deskRecords").doc(recordDocId(uid, store, recordKey)), bytes: 256 });
+      if (isShared) {
+        ops.push({ kind: "del", ref: adminDb.collection(SHARED_COL).doc(sharedDocId(store, recordKey)), bytes: 256 });
+      } else {
+        ops.push({ kind: "del", ref: adminDb.collection(PERSONAL_COL).doc(personalDocId(uid, store, recordKey)), bytes: 256 });
+      }
     }
   }
 
   for (const [store, rows] of Object.entries(delta.puts ?? {})) {
     if (!ALLOWED_STORE_SET.has(store) || !Array.isArray(rows)) continue;
     const keyField = keyFieldFor(store);
+    const isShared = CONTENT_STORE_SET.has(store);
     for (const row of rows) {
       if (ops.length >= MAX_RECORDS_PER_REQUEST) throw new Error("Delta exceeds maximum operations.");
       if (!row || typeof row !== "object") continue;
       const recordKey = String(row[keyField] ?? "");
-      if (!recordKey || (store === "meta" && recordKey === "deskRevision")) continue;
+      if (!recordKey || (store === "meta" && (recordKey === "deskRevision" || recordKey === "deskOwnerUid"))) continue;
       if (recordKey.length > 256) throw new Error(`Record key too long in ${store}.`);
-      const payload =
-        store === "files"
-          ? {
-              id: row.id,
-              name: String(row.name ?? row.id).slice(0, 256),
-              mime: safeMimeType(String(row.mime ?? "")),
-              size: typeof row.size === "number" ? Math.max(0, Math.floor(row.size)) : 0,
-              external: true,
-              data: "",
-            }
-          : stripUndefined(row);
+      const payload = isShared ? normalizeSharedPayload(store, row) : stripUndefined(row);
       if (!isValidStoreRecord(store, recordKey, payload)) {
         throw new Error(`Invalid record schema for ${store}/${recordKey}.`);
       }
@@ -263,12 +340,21 @@ export async function applyUserDeskDelta(
       if (bytes > MAX_DOC_BYTES) {
         throw new Error(`Record ${store}/${recordKey} exceeds maximum size.`);
       }
-      ops.push({
-        kind: "set",
-        ref: adminDb.collection("deskRecords").doc(recordDocId(uid, store as StoreKey, recordKey)),
-        data: { ownerId: uid, store, recordKey, payload, updatedAt: now },
-        bytes: bytes + 256,
-      });
+      if (isShared) {
+        ops.push({
+          kind: "set",
+          ref: adminDb.collection(SHARED_COL).doc(sharedDocId(store as StoreKey, recordKey)),
+          data: { store, recordKey, payload, updatedBy: uid, updatedAt: now },
+          bytes: bytes + 256,
+        });
+      } else {
+        ops.push({
+          kind: "set",
+          ref: adminDb.collection(PERSONAL_COL).doc(personalDocId(uid, store as StoreKey, recordKey)),
+          data: { ownerId: uid, store, recordKey, payload, updatedAt: now },
+          bytes: bytes + 256,
+        });
+      }
     }
   }
 
@@ -277,7 +363,7 @@ export async function applyUserDeskDelta(
   return { ok: true, desk: { revision: now, updatedAt: now, bundle: emptyBundle() } };
 }
 
-export async function writeUserDeskFile(
+export async function writeSharedDeskFile(
   uid: string,
   id: string,
   bytes: Uint8Array,
@@ -292,7 +378,7 @@ export async function writeUserDeskFile(
   const total = Math.max(1, Math.ceil(b64.length / CHUNK_CHARS));
   if (total > MAX_CHUNKS) throw new Error("File exceeds maximum chunk count.");
 
-  const firstOld = await adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, 0)).get();
+  const firstOld = await adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, 0)).get();
   const prevTotal = firstOld.exists ? Math.min(MAX_CHUNKS, Math.max(0, Number(firstOld.get("total") ?? 0))) : 0;
 
   const now = Date.now();
@@ -303,8 +389,8 @@ export async function writeUserDeskFile(
     const batch = adminDb.batch();
     const end = Math.min(total, start + 10);
     for (let i = start; i < end; i += 1) {
-      batch.set(adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, i)), {
-        ownerId: uid,
+      batch.set(adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, i)), {
+        updatedBy: uid,
         fileId: safe,
         index: i,
         total,
@@ -318,36 +404,32 @@ export async function writeUserDeskFile(
     await batch.commit();
   }
 
-  // Delete only trailing chunks after the new upload succeeds atomically.
   if (prevTotal > total) {
     const batch = adminDb.batch();
     for (let i = total; i < prevTotal; i += 1) {
-      batch.delete(adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, i)));
+      batch.delete(adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, i)));
     }
     await batch.commit();
   }
 }
 
-export async function readUserDeskFile(
-  uid: string,
+export async function readSharedDeskFile(
   id: string,
 ): Promise<{ bytes: Buffer; mime: string; name: string } | null> {
   const safe = assertValidFileId(id);
-  const first = await adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, 0)).get();
+  const first = await adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, 0)).get();
   if (!first.exists) return null;
   const firstData = first.data() as {
-    ownerId?: string;
     total?: number;
     mime?: string;
     name?: string;
     data?: string;
   };
-  if (firstData.ownerId !== uid) return null;
   const total = Math.min(MAX_CHUNKS, Math.max(1, Number(firstData.total ?? 1)));
   const parts = [String(firstData.data ?? "")];
   for (let i = 1; i < total; i += 1) {
-    const snap = await adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, i)).get();
-    if (!snap.exists || snap.get("ownerId") !== uid) return null;
+    const snap = await adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, i)).get();
+    if (!snap.exists) return null;
     parts.push(String(snap.get("data") ?? ""));
   }
   return {
@@ -357,14 +439,14 @@ export async function readUserDeskFile(
   };
 }
 
-export async function deleteUserDeskFile(uid: string, id: string): Promise<void> {
+export async function deleteSharedDeskFile(id: string): Promise<void> {
   const safe = assertValidFileId(id);
-  const first = await adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, 0)).get();
-  if (!first.exists || first.get("ownerId") !== uid) return;
+  const first = await adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, 0)).get();
+  if (!first.exists) return;
   const total = Math.min(MAX_CHUNKS, Math.max(1, Number(first.get("total") ?? 1)));
   const batch = adminDb.batch();
   for (let i = 0; i < total; i += 1) {
-    batch.delete(adminDb.collection("deskFileChunks").doc(chunkDocId(uid, safe, i)));
+    batch.delete(adminDb.collection(SHARED_CHUNKS_COL).doc(sharedChunkId(safe, i)));
   }
   await batch.commit();
 }
@@ -415,6 +497,37 @@ export function firestoreDeskBackend(uid: string) {
 
       if (Object.keys(puts).length === 0 && Object.keys(deletes).length === 0) {
         return current;
+      }
+
+      // Sync item.done toggles made by MCP tools into this user's private marks store
+      // without writing sharedContent if only `done` changed.
+      if (puts.items) {
+        const markRows = (puts.marks ??= []);
+        const markKeys = new Set(markRows.map((m) => String(m.itemId ?? "")));
+        const prevItemsById = new Map(current.bundle.items.map((it) => [it.id, it]));
+        const sharedItemChanges: Array<Record<string, unknown>> = [];
+        for (const row of puts.items) {
+          const id = String(row.id ?? "");
+          const prev = id ? prevItemsById.get(id) : undefined;
+          const nextDone = Boolean(row.done);
+          if (id && nextDone !== Boolean(prev?.done)) {
+            if (nextDone && !markKeys.has(id)) {
+              markRows.push({ itemId: id, confidence: "solid", at: Date.now() });
+            } else if (!nextDone) {
+              (deletes.marks ??= []).push(id);
+            }
+          }
+          if (!prev) {
+            sharedItemChanges.push(row);
+          } else {
+            const prevNorm = JSON.stringify({ ...prev, done: false });
+            const nextNorm = JSON.stringify({ ...row, done: false });
+            if (prevNorm !== nextNorm) sharedItemChanges.push(row);
+          }
+        }
+        if (sharedItemChanges.length) puts.items = sharedItemChanges;
+        else delete puts.items;
+        if (!markRows.length) delete puts.marks;
       }
 
       const saved = await applyUserDeskDelta(uid, { puts, deletes });

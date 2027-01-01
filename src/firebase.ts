@@ -199,3 +199,13 @@ export async function deskChunkDocId(ownerId: string, fileId: string, index: num
   const hash = await sha256Hex(fileId, 24);
   return `${ownerId}_${hash}_${index}`;
 }
+
+export async function sharedContentDocId(store: string, recordKey: string): Promise<string> {
+  const hash = await sha256Hex(recordKey, 40);
+  return `${store}_${hash}`;
+}
+
+export async function sharedChunkDocId(fileId: string, index: number): Promise<string> {
+  const hash = await sha256Hex(fileId, 24);
+  return `${hash}_${index}`;
+}

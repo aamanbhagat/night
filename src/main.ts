@@ -36,6 +36,7 @@ import {
   saveDuckSession,
   saveFile,
   saveItem,
+  saveItemLocalOnly,
   saveMark,
   saveMistake,
   savePlanBlock,
@@ -64,7 +65,7 @@ import type { SearchFilters } from "./search";
 import { indexTopics } from "./shelf";
 import { go, parseHash, renderChrome, type Route } from "./shell";
 import { gradeReview, type Grade } from "./srs";
-import { acceptRemoteOnConflict, getSyncConflict, getSyncStatus, keepLocalOnConflict, pullDeskIfNewer, pushDesk, startDeskSync } from "./sync";
+import { acceptRemoteOnConflict, getSyncConflict, getSyncStatus, keepLocalOnConflict, pushDesk, remoteSharedHasContent, startDeskSync } from "./sync";
 import { applyTheme, getTheme, toggleTheme } from "./theme";
 import { formatClock, getTimer, onTimer, pauseTimer, resetTimer, setDurations, startTimer } from "./timer";
 import { bindToc } from "./toc";
@@ -401,6 +402,7 @@ async function onSubmit(event: Event): Promise<void> {
     return;
   }
   if (form.matches("[data-generate]")) {
+    if (!(await ensureSignedIn())) return;
     await generateShelf(form);
     return;
   }
@@ -718,7 +720,7 @@ async function rateItem(itemId: string, confidence: Confidence): Promise<void> {
   if (!item) return;
   item.done = confidence === "solid";
   item.updatedAt = Date.now();
-  await saveItem(item);
+  await saveItemLocalOnly(item);
   await saveMark({ itemId, confidence, at: Date.now() });
   await rememberRating(itemId, confidence);
   await addReviewLog({
@@ -1015,6 +1017,7 @@ async function onClick(event: Event): Promise<void> {
   }
 
   if (button.dataset.captureCard !== undefined) {
+    if (!(await ensureSignedIn())) return;
     const itemId = button.dataset.item || "";
     const topic = button.dataset.topic || "review";
     const text = button.dataset.text || "";
@@ -1041,10 +1044,12 @@ async function onClick(event: Event): Promise<void> {
   }
 
   if (button.dataset.genPair) {
+    if (!(await ensureSignedIn())) return;
     await generateHinglishPair(button.dataset.genPair, button);
     return;
   }
   if (button.matches("[data-batch-hinglish]")) {
+    if (!(await ensureSignedIn())) return;
     await batchGenerateHinglish(button);
     return;
   }
@@ -1152,6 +1157,7 @@ async function onClick(event: Event): Promise<void> {
     return;
   }
   if (button.dataset.toggleDone) {
+    if (!(await ensureSignedIn())) return;
     const item = await getItem(button.dataset.toggleDone);
     if (!item) return;
     if (item.type === "topic" && !item.done) {
@@ -1160,9 +1166,11 @@ async function onClick(event: Event): Promise<void> {
     }
     item.done = !item.done;
     item.updatedAt = Date.now();
-    await saveItem(item);
-    if (!item.done) await deleteMark(item.id);
-    if (item.done) {
+    await saveItemLocalOnly(item);
+    if (!item.done) {
+      await deleteMark(item.id);
+    } else {
+      await saveMark({ itemId: item.id, confidence: "solid", at: Date.now() });
       const { getMeta } = await import("./db");
       const days = await getMeta<string[]>("studyDays", []);
       const today = todayKey();
@@ -1176,6 +1184,7 @@ async function onClick(event: Event): Promise<void> {
   }
 
   if (button.dataset.renameSubject) {
+    if (!(await ensureSignedIn())) return;
     const subject = await getSubject(button.dataset.renameSubject);
     const name = subject ? prompt("Subject name", subject.name) : null;
     if (subject && name?.trim()) {
@@ -1186,17 +1195,20 @@ async function onClick(event: Event): Promise<void> {
     return;
   }
   if (button.dataset.deleteSubject) {
-    if (!confirm("Delete this subject and every chapter on it?")) return;
+    if (!(await ensureSignedIn())) return;
+    if (!confirm("Delete this subject and every chapter on it for everyone?")) return;
     await deleteSubject(button.dataset.deleteSubject);
     go("/");
     return;
   }
   if (button.dataset.moveSubject) {
+    if (!(await ensureSignedIn())) return;
     await moveSubject(button.dataset.moveSubject, Number(button.dataset.dir) as -1 | 1);
     await render();
     return;
   }
   if (button.dataset.renameChapter) {
+    if (!(await ensureSignedIn())) return;
     const chapter = await getChapter(button.dataset.renameChapter);
     const name = chapter ? prompt("Chapter name", chapter.name) : null;
     if (chapter && name?.trim()) {
@@ -1207,17 +1219,20 @@ async function onClick(event: Event): Promise<void> {
     return;
   }
   if (button.dataset.deleteChapter) {
-    if (!confirm("Delete this chapter and its items?")) return;
+    if (!(await ensureSignedIn())) return;
+    if (!confirm("Delete this chapter and its items for everyone?")) return;
     await deleteChapter(button.dataset.deleteChapter);
     go(`/s/${button.dataset.subject}`);
     return;
   }
   if (button.dataset.moveChapter) {
+    if (!(await ensureSignedIn())) return;
     await moveChapter(button.dataset.moveChapter, Number(button.dataset.dir) as -1 | 1);
     await render();
     return;
   }
   if (button.dataset.renameItem) {
+    if (!(await ensureSignedIn())) return;
     const item = await getItem(button.dataset.renameItem);
     const name = item ? prompt("Title", item.title) : null;
     if (item && name?.trim()) {
@@ -1229,7 +1244,8 @@ async function onClick(event: Event): Promise<void> {
     return;
   }
   if (button.dataset.deleteItem) {
-    if (!confirm("Delete this item?")) return;
+    if (!(await ensureSignedIn())) return;
+    if (!confirm("Delete this item for everyone?")) return;
     await deleteItem(button.dataset.deleteItem);
     go(`/s/${button.dataset.subject}/c/${button.dataset.chapter}`);
     return;
@@ -2112,11 +2128,6 @@ async function boot(): Promise<void> {
     }
     await render();
     void (async () => {
-      const pulled = await pullDeskIfNewer();
-      const imported = await importIndexesIfNeeded();
-      const purged = await purgeDemoIfPresent();
-      if (imported || purged) await pushDesk();
-      if (imported || pulled || purged) await render();
       startDeskSync(() => {
         if (isEditingDesk()) {
           livePending = true;
@@ -2124,6 +2135,11 @@ async function boot(): Promise<void> {
         }
         void render(true);
       });
+      const hasShared = await remoteSharedHasContent();
+      const imported = hasShared ? false : await importIndexesIfNeeded();
+      const purged = await purgeDemoIfPresent();
+      if (imported || purged) await pushDesk();
+      if (imported || purged) await render();
     })().catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       const main = app.querySelector("#main");

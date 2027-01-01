@@ -2,7 +2,7 @@
   "entities": {
     "DeskRecord": {
       "title": "Desk Record",
-      "description": "One record belonging to a user's study desk store (doc ID: {ownerId}_{store}_{sha256_40hex}; meta/deskRevision is disallowed).",
+      "description": "One personal progress record belonging to a user's study desk store (doc ID: {ownerId}_{store}_{sha256_40hex}; meta/deskRevision is disallowed).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -12,15 +12,11 @@
         },
         "store": {
           "type": "string",
-          "description": "Desk store name.",
+          "description": "Personal desk store name.",
           "enum": [
-            "subjects",
-            "chapters",
-            "items",
             "reviews",
             "sessions",
             "plan",
-            "files",
             "stats",
             "meta",
             "marks",
@@ -40,7 +36,7 @@
         },
         "payload": {
           "type": "object",
-          "description": "Serialized record matching the strict per-store and per-item-type schema in src/types.ts with primary key equal to recordKey."
+          "description": "Serialized record matching the strict per-store schema in src/types.ts with primary key equal to recordKey."
         },
         "updatedAt": {
           "type": "integer",
@@ -51,7 +47,7 @@
     },
     "DeskFileChunk": {
       "title": "Desk File Chunk",
-      "description": "One base64 chunk (up to 450,000 chars) of an uploaded study attachment owned by a user (doc ID: {ownerId}_{sha256_24hex}_{index}).",
+      "description": "Legacy per-user base64 attachment chunk (doc ID: {ownerId}_{sha256_24hex}_{index}).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -61,7 +57,7 @@
         },
         "fileId": {
           "type": "string",
-          "description": "Identifier matching the file record in deskRecords (not '.' or '..').",
+          "description": "Identifier matching the file record (not '.' or '..').",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9._-]+$"
         },
@@ -99,16 +95,106 @@
         }
       },
       "required": ["ownerId", "fileId", "index", "total", "name", "mime", "size", "data", "updatedAt"]
+    },
+    "SharedContent": {
+      "title": "Shared Content Record",
+      "description": "One collaborative study content record visible to all users (doc ID: {store}_{sha256_40hex}; items.payload.done is normalized to false; files are metadata-only).",
+      "type": "object",
+      "properties": {
+        "store": {
+          "type": "string",
+          "description": "Shared content store name.",
+          "enum": ["subjects", "chapters", "items", "files"]
+        },
+        "recordKey": {
+          "type": "string",
+          "description": "Primary key of the content record (id).",
+          "maxLength": 256
+        },
+        "payload": {
+          "type": "object",
+          "description": "Serialized content record matching src/types.ts with id == recordKey."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the last signed-in user who created or updated this record.",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch timestamp in milliseconds (0 <= updatedAt <= server time + 5 min)."
+        }
+      },
+      "required": ["store", "recordKey", "payload", "updatedBy", "updatedAt"]
+    },
+    "SharedFileChunk": {
+      "title": "Shared File Chunk",
+      "description": "One base64 chunk (up to 450,000 chars) of a shared study attachment (doc ID: {sha256_24hex}_{index}).",
+      "type": "object",
+      "properties": {
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the last signed-in user who uploaded this chunk.",
+          "maxLength": 128
+        },
+        "fileId": {
+          "type": "string",
+          "description": "Identifier matching the file record in sharedContent (not '.' or '..').",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._-]+$"
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk index (0 to 18)."
+        },
+        "total": {
+          "type": "integer",
+          "description": "Total number of chunks for this file (1 to 19)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Original display filename.",
+          "maxLength": 256
+        },
+        "mime": {
+          "type": "string",
+          "description": "MIME type of the file.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+(; *[a-zA-Z0-9.+_-]+=[a-zA-Z0-9.+_-]+)*$"
+        },
+        "size": {
+          "type": "integer",
+          "description": "Total byte size of the unencoded file (max 6 MB)."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded chunk bytes.",
+          "maxLength": 450000
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch timestamp in milliseconds (0 <= updatedAt <= server time + 5 min)."
+        }
+      },
+      "required": ["updatedBy", "fileId", "index", "total", "name", "mime", "size", "data", "updatedAt"]
     }
   },
   "firestore": {
+    "/sharedContent/{docId}": {
+      "schema": "SharedContent",
+      "description": "Publicly readable collaborative subjects, chapters, items, and file metadata; any signed-in user may create, edit, or delete."
+    },
+    "/sharedFileChunks/{chunkId}": {
+      "schema": "SharedFileChunk",
+      "description": "Shared chunked binary attachments referenced by shared file items (direct get only, no list; signed-in users may write/delete)."
+    },
     "/deskRecords/{recordId}": {
       "schema": "DeskRecord",
-      "description": "Per-user study desk records synced in real time across devices."
+      "description": "Private per-user study progress records synced in real time across devices."
     },
     "/deskFileChunks/{chunkId}": {
       "schema": "DeskFileChunk",
-      "description": "Per-user chunked binary attachments referenced by file items."
+      "description": "Legacy per-user chunked binary attachments (owner-only)."
     }
   }
 }
