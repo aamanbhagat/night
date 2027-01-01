@@ -21,7 +21,9 @@ import {
   sharedChunkDocId,
   sharedContentDocId,
 } from "./firebase";
+import { loadStarterLibrary } from "./indexes";
 import { CONTENT_STORES, CONTENT_STORE_SET, PERSONAL_STORES, PERSONAL_STORE_SET } from "./server/desk-validate";
+import { starterFingerprint } from "./starter-ids";
 import type { BackupBundle, FileRecord, Mark } from "./types";
 import { base64ToBlob, blobToBase64 } from "./util";
 
@@ -60,8 +62,6 @@ let pushTimer: number | null = null;
 let started = false;
 let sharedSynced = false;
 let personalSynced = false;
-let sharedHasDocs = false;
-let seedingShared = false;
 let sessionEpoch = 0;
 let unsubShared: Unsubscribe | null = null;
 let unsubPersonal: Unsubscribe | null = null;
@@ -362,6 +362,13 @@ async function writeSharedRecords(
     | { kind: "del"; docId: string; bytes: number }
   > = [];
 
+  const starter = await loadStarterLibrary();
+  const starterPrints: Record<string, Map<string, string>> = {
+    subjects: new Map(starter.subjects.map((s) => [s.id, starterFingerprint(s)])),
+    chapters: new Map(starter.chapters.map((c) => [c.id, starterFingerprint(c)])),
+    items: new Map(starter.items.map((it) => [it.id, starterFingerprint(it)])),
+  };
+
   for (const item of puts) {
     if (!CONTENT_STORE_SET.has(item.store)) continue;
     if (!item.recordKey || item.recordKey.length > 256) {
@@ -369,6 +376,10 @@ async function writeSharedRecords(
       continue;
     }
     const payload = formatSharedPayload(item.store, item.payload);
+    const expectedStarter = starterPrints[item.store]?.get(item.recordKey);
+    if (expectedStarter !== undefined && expectedStarter === starterFingerprint(payload)) {
+      continue;
+    }
     const bytes = approxSize(payload);
     if (bytes > MAX_DOC_BYTES) {
       skippedOversized = true;
@@ -468,14 +479,29 @@ async function applySharedContent(
   revision: number,
   preserveDirty = true,
 ): Promise<void> {
-  const dump = await dumpAll();
+  const [dump, starter] = await Promise.all([dumpAll(), loadStarterLibrary()]);
   const solidIds = new Set(dump.marks.filter((m) => m.confidence === "solid").map((m) => m.itemId));
   const files = await hydrateFiles(shared.files);
 
+  const subById = new Map<string, Record<string, unknown>>(
+    starter.subjects.map((s) => [s.id, structuredClone(s) as unknown as Record<string, unknown>]),
+  );
+  for (const s of shared.subjects) subById.set(s.id, structuredClone(s) as unknown as Record<string, unknown>);
+
+  const chById = new Map<string, Record<string, unknown>>(
+    starter.chapters.map((c) => [c.id, structuredClone(c) as unknown as Record<string, unknown>]),
+  );
+  for (const c of shared.chapters) chById.set(c.id, structuredClone(c) as unknown as Record<string, unknown>);
+
+  const itById = new Map<string, Record<string, unknown>>(
+    starter.items.map((it) => [it.id, { ...it, done: solidIds.has(it.id) } as unknown as Record<string, unknown>]),
+  );
+  for (const it of shared.items) itById.set(it.id, { ...it, done: solidIds.has(it.id) } as unknown as Record<string, unknown>);
+
   const nextShared: Record<string, Array<Record<string, unknown>>> = {
-    subjects: structuredClone(shared.subjects) as unknown as Array<Record<string, unknown>>,
-    chapters: structuredClone(shared.chapters) as unknown as Array<Record<string, unknown>>,
-    items: shared.items.map((it) => ({ ...it, done: solidIds.has(it.id) })) as unknown as Array<Record<string, unknown>>,
+    subjects: [...subById.values()],
+    chapters: [...chById.values()],
+    items: [...itById.values()],
     files: structuredClone(shared.files) as unknown as Array<Record<string, unknown>>,
   };
 
@@ -625,34 +651,6 @@ async function clearLocalPersonalState(): Promise<void> {
   }
 }
 
-async function seedEmptySharedFromLocal(uid: string): Promise<void> {
-  if (seedingShared || sharedHasDocs) return;
-  seedingShared = true;
-  try {
-    const dump = await dumpAll();
-    if (!dump.subjects.length && !dump.items.length) return;
-    const puts: Array<{ store: StoreName; recordKey: string; payload: Record<string, unknown> }> = [];
-    for (const s of dump.subjects) puts.push({ store: "subjects", recordKey: s.id, payload: s as unknown as Record<string, unknown> });
-    for (const c of dump.chapters) puts.push({ store: "chapters", recordKey: c.id, payload: c as unknown as Record<string, unknown> });
-    for (const it of dump.items) puts.push({ store: "items", recordKey: it.id, payload: it as unknown as Record<string, unknown> });
-    for (const f of dump.files) {
-      if (f.blob.size > MAX_FILE_BYTES) continue;
-      const uploaded = await uploadSharedFileChunks(uid, f);
-      if (!uploaded) continue;
-      puts.push({ store: "files", recordKey: f.id, payload: { id: f.id, name: f.name, mime: f.mime, size: f.blob.size } });
-    }
-    if (puts.length) {
-      const { rev } = await writeSharedRecords(uid, puts, []);
-      if (rev) {
-        sharedHasDocs = true;
-        await setMeta(SHARED_REV_KEY, rev);
-      }
-    }
-  } finally {
-    seedingShared = false;
-  }
-}
-
 export async function keepLocalOnConflict(): Promise<void> {
   lastConflict = null;
   window.dispatchEvent(new Event("night:conflict"));
@@ -771,15 +769,6 @@ function startSharedListener(): void {
       if (snap.metadata.hasPendingWrites && sharedSynced) return;
       void (async () => {
         try {
-          if (snap.empty) {
-            sharedHasDocs = false;
-            sharedSynced = true;
-            const user = getCurrentUser();
-            if (user) await seedEmptySharedFromLocal(user.uid);
-            notifyAuthUi();
-            return;
-          }
-          sharedHasDocs = true;
           const shared = {
             subjects: [] as BackupBundle["subjects"],
             chapters: [] as BackupBundle["chapters"],
@@ -795,6 +784,7 @@ function startSharedListener(): void {
           }
           await applySharedContent(shared, maxUpdated, true);
           sharedSynced = true;
+          syncError = "";
           notifyAuthUi();
           remoteChangeCb?.();
         } catch {
@@ -804,7 +794,12 @@ function startSharedListener(): void {
       })();
     },
     (error) => {
-      syncError = "Could not load shared study content.";
+      const code = (error as { code?: string })?.code ?? "";
+      const msg = error instanceof Error ? error.message : String(error);
+      syncError =
+        code === "resource-exhausted" || /quota/i.test(msg)
+          ? "Cloud sync daily quota reached. Starter topics still work locally — retry after reset."
+          : "Could not load shared study content.";
       notifyAuthUi();
       try {
         handleFirestoreError(error, OperationType.LIST, "sharedContent");
@@ -864,9 +859,6 @@ function startPersonalListener(uid: string): void {
             if (isStalePersonal(epoch, uid)) return;
             if (storedOwner && storedOwner !== uid) {
               await clearLocalPersonalState();
-            }
-            if (sharedSynced && !sharedHasDocs) {
-              await seedEmptySharedFromLocal(uid);
             }
             if (snap.empty) {
               const dump = await dumpAll();

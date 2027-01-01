@@ -216,18 +216,20 @@ async function deleteOne(store: StoreName, key: string): Promise<void> {
   forget(store);
 }
 
-export async function putMany<T>(store: StoreName, rows: T[]): Promise<void> {
+export async function putMany<T>(store: StoreName, rows: T[], notify = true): Promise<void> {
   if (!rows.length) return;
   const db = await openDb();
   const tx = db.transaction(store, "readwrite");
   const objectStore = tx.objectStore(store);
   for (const row of rows) objectStore.put(row);
   await txDone(tx);
-  for (const row of rows) {
-    const k = recordKey(store, row);
-    if (k) dirtyListener?.(store, "put", k);
+  if (notify) {
+    for (const row of rows) {
+      const k = recordKey(store, row);
+      if (k) dirtyListener?.(store, "put", k);
+    }
   }
-  forget(store);
+  forget(store, notify);
 }
 
 async function clearStore(store: StoreName): Promise<void> {

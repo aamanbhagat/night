@@ -12,6 +12,7 @@ import {
   type StoreKey,
 } from "./desk-validate";
 import { adminDb } from "./firebase-admin";
+import { isUnmodifiedStarterRecord, loadServerStarterLibrary } from "./starter-server";
 
 const SHARED_COL = "sharedContent";
 const PERSONAL_COL = "deskRecords";
@@ -136,21 +137,34 @@ export async function readSharedContent(): Promise<{
   items: BackupBundle["items"];
   files: BackupBundle["files"];
 }> {
-  const snap = await adminDb.collection(SHARED_COL).limit(MAX_RECORDS_PER_REQUEST).get();
-  const out = {
-    subjects: [] as BackupBundle["subjects"],
-    chapters: [] as BackupBundle["chapters"],
-    items: [] as BackupBundle["items"],
-    files: [] as BackupBundle["files"],
-  };
+  const [starter, snap] = await Promise.all([
+    loadServerStarterLibrary(),
+    adminDb.collection(SHARED_COL).limit(MAX_RECORDS_PER_REQUEST).get(),
+  ]);
+  const subjectsById = new Map(starter.subjects.map((s) => [s.id, s]));
+  const chaptersById = new Map(starter.chapters.map((c) => [c.id, c]));
+  const itemsById = new Map(starter.items.map((it) => [it.id, it]));
+  const filesById = new Map<string, BackupBundle["files"][number]>();
+
   let maxUpdatedAt = 0;
   for (const doc of snap.docs) {
     const data = doc.data() as { store?: string; payload?: Record<string, unknown>; updatedAt?: number };
     if (!data.store || !CONTENT_STORE_SET.has(data.store) || !data.payload) continue;
-    (out[data.store as keyof typeof out] as unknown[]).push(data.payload);
+    const id = String(data.payload.id ?? "");
+    if (!id) continue;
+    if (data.store === "subjects") subjectsById.set(id, data.payload as unknown as BackupBundle["subjects"][number]);
+    else if (data.store === "chapters") chaptersById.set(id, data.payload as unknown as BackupBundle["chapters"][number]);
+    else if (data.store === "items") itemsById.set(id, data.payload as unknown as BackupBundle["items"][number]);
+    else if (data.store === "files") filesById.set(id, data.payload as unknown as BackupBundle["files"][number]);
     if (typeof data.updatedAt === "number" && data.updatedAt > maxUpdatedAt) maxUpdatedAt = data.updatedAt;
   }
-  return { revision: maxUpdatedAt, ...out };
+  return {
+    revision: maxUpdatedAt,
+    subjects: [...subjectsById.values()],
+    chapters: [...chaptersById.values()],
+    items: [...itemsById.values()],
+    files: [...filesById.values()],
+  };
 }
 
 export async function readUserDesk(uid: string): Promise<DeskFile> {
@@ -239,6 +253,9 @@ export async function commitUserDesk(
       if (!recordKey || (store === "meta" && (recordKey === "deskRevision" || recordKey === "deskOwnerUid"))) continue;
       if (recordKey.length > 256) throw new Error(`Record key too long in ${store}.`);
       const payload = isShared ? normalizeSharedPayload(store, row) : stripUndefined(row);
+      if (isShared && (await isUnmodifiedStarterRecord(store, payload))) {
+        continue;
+      }
       if (!isValidStoreRecord(store, recordKey, payload)) {
         throw new Error(`Invalid record schema for ${store}/${recordKey}.`);
       }
@@ -333,6 +350,9 @@ export async function applyUserDeskDelta(
       if (!recordKey || (store === "meta" && (recordKey === "deskRevision" || recordKey === "deskOwnerUid"))) continue;
       if (recordKey.length > 256) throw new Error(`Record key too long in ${store}.`);
       const payload = isShared ? normalizeSharedPayload(store, row) : stripUndefined(row);
+      if (isShared && (await isUnmodifiedStarterRecord(store, payload))) {
+        continue;
+      }
       if (!isValidStoreRecord(store, recordKey, payload)) {
         throw new Error(`Invalid record schema for ${store}/${recordKey}.`);
       }

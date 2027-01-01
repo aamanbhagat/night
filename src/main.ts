@@ -65,7 +65,7 @@ import type { SearchFilters } from "./search";
 import { indexTopics } from "./shelf";
 import { go, parseHash, renderChrome, type Route } from "./shell";
 import { gradeReview, type Grade } from "./srs";
-import { acceptRemoteOnConflict, getSyncConflict, getSyncStatus, keepLocalOnConflict, pushDesk, remoteSharedHasContent, startDeskSync } from "./sync";
+import { acceptRemoteOnConflict, getSyncConflict, getSyncStatus, keepLocalOnConflict, pushDesk, startDeskSync } from "./sync";
 import { applyTheme, getTheme, toggleTheme } from "./theme";
 import { formatClock, getTimer, onTimer, pauseTimer, resetTimer, setDurations, startTimer } from "./timer";
 import { bindToc } from "./toc";
@@ -2135,10 +2135,9 @@ async function boot(): Promise<void> {
         }
         void render(true);
       });
-      const hasShared = await remoteSharedHasContent();
-      const imported = hasShared ? false : await importIndexesIfNeeded();
+      const imported = await importIndexesIfNeeded();
       const purged = await purgeDemoIfPresent();
-      if (imported || purged) await pushDesk();
+      if (purged) await pushDesk();
       if (imported || purged) await render();
     })().catch((error) => {
       const message = error instanceof Error ? error.message : String(error);

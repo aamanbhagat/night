@@ -1,34 +1,10 @@
-import {
-  addSubject,
-  getMeta,
-  listChapters,
-  listItems,
-  listSubjects,
-  putMany,
-  saveChapter,
-  saveSubject,
-  setMeta,
-} from "./db";
-import type { Chapter, Item, Subject } from "./types";
-import { uid } from "./util";
+import { listChapters, listItems, listSubjects, putMany } from "./db";
+import { STARTER_INDEXES, buildStarterLibrary, parseIndex, type ParsedIndex, type StarterLibrary } from "./starter-ids";
 
-type ParsedIndex = {
-  roadmap: string;
-  az: string;
-  resourcesTitle: string;
-  resources: string;
-  sections: { name: string; topics: string[] }[];
-};
+export { parseIndex, type ParsedIndex };
 
-const INDEXES: { subject: string; file: string }[] = [
-  { subject: "maths", file: "/indexes/mathematics.md" },
-  { subject: "physics", file: "/indexes/physics.md" },
-  { subject: "chemistry", file: "/indexes/chemistry.md" },
-  { subject: "bio", file: "/indexes/biology.md" },
-  { subject: "python", file: "/indexes/python.md" },
-  { subject: "rust", file: "/indexes/rust.md" },
-  { subject: "machine learning", file: "/indexes/machine-learning.md" },
-];
+let cachedLibrary: StarterLibrary | null = null;
+let loadingLibrary: Promise<StarterLibrary> | null = null;
 
 async function loadIndex(file: string): Promise<string> {
   const response = await fetch(file);
@@ -36,166 +12,46 @@ async function loadIndex(file: string): Promise<string> {
   return response.text();
 }
 
-const SUBJECT_ORDER = [
-  "maths",
-  "physics",
-  "chemistry",
-  "bio",
-  "python",
-  "rust",
-  "machine learning",
-  "programming",
-];
-
-function sectionBody(markdown: string, heading: string): string {
-  const start = markdown.indexOf(`## ${heading}`);
-  if (start < 0) return "";
-  const from = markdown.indexOf("\n", start);
-  const rest = markdown.slice(from + 1);
-  const next = rest.search(/^## /m);
-  return (next < 0 ? rest : rest.slice(0, next)).trim();
-}
-
-function rewriteAssets(markdown: string): string {
-  return markdown.replaceAll("](images/", "](/indexes/");
-}
-
-export function parseIndex(markdown: string): ParsedIndex {
-  const indexStart = markdown.search(/^## Complete topic index$/m);
-  const azStart = markdown.search(/^## A–Z quick index$/m);
-  const resourceMatch = markdown.match(/^## ((?:Practice and resources)|(?:Projects and resources)|(?:Safe activities and resources)|(?:Safe experiments and resources))$/m);
-  const roadmap = rewriteAssets(markdown.slice(0, indexStart < 0 ? markdown.length : indexStart).trim());
-  const indexBlock =
-    indexStart < 0 ? "" : markdown.slice(indexStart, azStart < 0 ? markdown.length : azStart);
-  const sections: ParsedIndex["sections"] = [];
-  const chunks = indexBlock.split(/^### /m).slice(1);
-  for (const chunk of chunks) {
-    const newline = chunk.indexOf("\n");
-    const name = (newline < 0 ? chunk : chunk.slice(0, newline)).trim();
-    const body = newline < 0 ? "" : chunk.slice(newline + 1);
-    const topics = [...body.matchAll(/^- \[[ xX]\] (.+)$/gm)].map((match) => match[1].trim());
-    if (name) sections.push({ name, topics });
-  }
-  const resourcesTitle = resourceMatch?.[1] ?? "resources";
-  return {
-    roadmap,
-    az: azStart < 0 ? "" : sectionBody(markdown, "A–Z quick index"),
-    resourcesTitle,
-    resources: resourceMatch ? sectionBody(markdown, resourcesTitle) : "",
-    sections,
-  };
-}
-
-async function ensureSubject(name: string): Promise<Subject> {
-  const subjects = await listSubjects();
-  const existing = subjects.find((subject) => subject.name.toLowerCase() === name.toLowerCase());
-  if (existing) return existing;
-  return addSubject(name);
-}
-
-async function orderSubjects(): Promise<void> {
-  const subjects = await listSubjects();
-  const rank = new Map(SUBJECT_ORDER.map((name, index) => [name, index]));
-  const sorted = [...subjects].sort((a, b) => {
-    const left = rank.get(a.name.toLowerCase()) ?? 100 + a.order;
-    const right = rank.get(b.name.toLowerCase()) ?? 100 + b.order;
-    return left - right;
+export async function loadStarterLibrary(): Promise<StarterLibrary> {
+  if (cachedLibrary) return cachedLibrary;
+  if (loadingLibrary) return loadingLibrary;
+  loadingLibrary = (async () => {
+    const files = await Promise.all(
+      STARTER_INDEXES.map(async (entry) => ({
+        subject: entry.subject,
+        markdown: await loadIndex(entry.file),
+      })),
+    );
+    cachedLibrary = buildStarterLibrary(files);
+    return cachedLibrary;
+  })().finally(() => {
+    loadingLibrary = null;
   });
-  for (const [index, subject] of sorted.entries()) {
-    if (subject.order !== index) {
-      subject.order = index;
-      await saveSubject(subject);
-    }
-  }
+  return loadingLibrary;
 }
 
 export async function importIndexesIfNeeded(): Promise<boolean> {
-  const now = Date.now();
-  const newChapters: Chapter[] = [];
-  const newItems: Item[] = [];
-  const existingItems = await listItems();
+  const starter = await loadStarterLibrary();
+  const [existingSubjects, existingChapters, existingItems] = await Promise.all([
+    listSubjects(),
+    listChapters(),
+    listItems(),
+  ]);
 
-  for (const entry of INDEXES) {
-    const subject = await ensureSubject(entry.subject);
-    const chapters = await listChapters(subject.id);
-    const parsed = parseIndex(await loadIndex(entry.file));
-    let order = chapters.reduce((max, chapter) => Math.max(max, chapter.order), -1) + 1;
+  const haveSub = new Set(existingSubjects.map((s) => s.id));
+  const haveCh = new Set(existingChapters.map((c) => c.id));
+  const haveIt = new Set(existingItems.map((it) => it.id));
 
-    const ensureChapter = async (name: string) => {
-      const found = chapters.find((chapter) => chapter.name === name);
-      if (found) return found;
-      const chapter: Chapter = {
-        id: uid(),
-        subjectId: subject.id,
-        name,
-        order,
-        createdAt: now,
-      };
-      order += 1;
-      chapters.push(chapter);
-      newChapters.push(chapter);
-      await saveChapter(chapter);
-      return chapter;
-    };
+  const missingSubjects = starter.subjects.filter((s) => !haveSub.has(s.id));
+  const missingChapters = starter.chapters.filter((c) => !haveCh.has(c.id));
+  const missingItems = starter.items.filter((it) => !haveIt.has(it.id));
 
-    const ensureNote = (chapterId: string, title: string, markdown: string) => {
-      const found = existingItems.find((item) => item.chapterId === chapterId && item.title === title);
-      if (found || !markdown.trim()) return;
-      const note: Item = {
-        id: uid(),
-        chapterId,
-        type: "note",
-        title,
-        order: 0,
-        done: false,
-        createdAt: now,
-        updatedAt: now,
-        payload: { markdown },
-      };
-      existingItems.push(note);
-      newItems.push(note);
-    };
+  // Local-only writes (notify=false): starter syllabus is served statically from
+  // /indexes/*.md and must never flood Firestore sharedContent.
+  if (missingSubjects.length) await putMany("subjects", missingSubjects, false);
+  if (missingChapters.length) await putMany("chapters", missingChapters, false);
+  if (missingItems.length) await putMany("items", missingItems, false);
+  await putMany("meta", [{ key: "indexes-v2", value: true }], false);
 
-    const roadmap = await ensureChapter("roadmap");
-    ensureNote(roadmap.id, "roadmap", parsed.roadmap);
-
-    for (const section of parsed.sections) {
-      const chapter = await ensureChapter(section.name);
-      const present = new Set(
-        existingItems.filter((item) => item.chapterId === chapter.id).map((item) => item.title),
-      );
-      section.topics.forEach((topic, index) => {
-        if (present.has(topic)) return;
-        const item: Item = {
-          id: uid(),
-          chapterId: chapter.id,
-          type: "topic",
-          title: topic,
-          order: index,
-          done: false,
-          createdAt: now,
-          updatedAt: now,
-          payload: { detail: topic },
-        };
-        existingItems.push(item);
-        newItems.push(item);
-        present.add(topic);
-      });
-    }
-
-    if (parsed.az) {
-      const az = await ensureChapter("A–Z index");
-      ensureNote(az.id, "A–Z quick index", parsed.az);
-    }
-    if (parsed.resources) {
-      const resources = await ensureChapter(parsed.resourcesTitle.toLowerCase());
-      ensureNote(resources.id, parsed.resourcesTitle, parsed.resources);
-    }
-  }
-
-  if (newChapters.length) await putMany("chapters", newChapters);
-  if (newItems.length) await putMany("items", newItems);
-  await orderSubjects();
-  await setMeta("indexes-v1", true);
-  return newChapters.length > 0 || newItems.length > 0;
+  return missingSubjects.length > 0 || missingChapters.length > 0 || missingItems.length > 0;
 }
