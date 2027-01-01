@@ -1,5 +1,6 @@
+import { getLang } from "../i18n";
 import { barHtml } from "../progress";
-import { indexTopics } from "../shelf";
+import { indexTopics, normalizeTopicKey } from "../shelf";
 import type { Chapter, Confidence, Item, Subject } from "../types";
 import { esc, pad2, pct } from "../util";
 
@@ -21,18 +22,16 @@ function shortSectionCode(name: string, fallbackIndex: number): string {
   return m ? m[1] : pad2(fallbackIndex + 1);
 }
 
-function topicLangBadges(topic: Item, chapterItems: Item[]): string {
-  const prefix = `${topic.title} `;
-  const hasEn = chapterItems.some(
-    (row) => row.lang === "en" && row.type === "note" && (row.title === topic.title || row.title.startsWith(prefix)),
-  );
-  const hasHi = chapterItems.some(
-    (row) => row.lang === "hi" && row.type === "note" && (row.title === topic.title || row.title.startsWith(prefix)),
-  );
-  const badges: string[] = [];
-  if (hasEn) badges.push(`<span class="rm-lang">EN</span>`);
-  if (hasHi) badges.push(`<span class="rm-lang">HI</span>`);
-  return badges.join("");
+function topicLessons(topic: Item, chapterItems: Item[]): { en?: Item; hi?: Item } {
+  const key = normalizeTopicKey(topic.title);
+  const out: { en?: Item; hi?: Item } = {};
+  for (const row of chapterItems) {
+    if (!row.lang || (row.type !== "topic" && row.type !== "note")) continue;
+    if (normalizeTopicKey(row.title) !== key) continue;
+    if (row.lang === "en" && (!out.en || row.type === "topic")) out.en = row;
+    if (row.lang === "hi" && (!out.hi || row.type === "topic")) out.hi = row;
+  }
+  return out;
 }
 
 export function renderRoadmapIndex(
@@ -41,6 +40,7 @@ export function renderRoadmapIndex(
   allItems: Item[],
   markById: Map<string, Confidence>,
 ): string {
+  const lang = getLang();
   const subjectChapters = allChapters
     .filter((c) => c.subjectId === subject.id)
     .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
@@ -70,7 +70,10 @@ export function renderRoadmapIndex(
     const topics = bareTopics.length
       ? bareTopics
       : chapterItems.filter((row) => (row.type === "topic" || row.type === "note") && !row.lang);
-    const done = topics.filter((row) => row.done).length;
+    const done = topics.filter((row) => {
+      const slot = topicLessons(row, chapterItems);
+      return Boolean(row.done || slot.en?.done || slot.hi?.done);
+    }).length;
     totalTopics += topics.length;
     totalDone += done;
     return {
@@ -102,19 +105,27 @@ export function renderRoadmapIndex(
       const sectionLower = s.chapter.name.toLowerCase();
       const rows = s.topics
         .map((topic, tIdx) => {
-          const conf = markById.get(topic.id);
-          const badges = topicLangBadges(topic, s.chapterItems);
+          const slot = topicLessons(topic, s.chapterItems);
+          const target = (lang === "hi" ? (slot.hi ?? slot.en) : (slot.en ?? slot.hi)) ?? topic;
+          const isDone = Boolean(topic.done || target.done);
+          const conf = markById.get(target.id) ?? markById.get(topic.id);
+          const badges = [
+            slot.en ? `<span class="rm-lang">EN</span>` : "",
+            slot.hi ? `<span class="rm-lang">HI</span>` : "",
+          ]
+            .filter(Boolean)
+            .join("");
           const searchHay = `${sectionLower} ${topic.title.toLowerCase()} ${conf ?? ""}`;
           return `
             <li class="tickrow rm-row" data-filter-text="${esc(searchHay)}">
-              <button class="tick${topic.done ? " on" : ""}" type="button" data-toggle-done="${esc(topic.id)}" aria-pressed="${topic.done}" aria-label="${topic.done ? "Mark undone" : "Mark done"}">${topic.done ? "✓" : ""}</button>
-              <a class="row" href="/item/${esc(topic.id)}">
+              <button class="tick${isDone ? " on" : ""}" type="button" data-toggle-done="${esc(target.id)}" aria-pressed="${isDone}" aria-label="${isDone ? "Mark undone" : "Mark done"}">${isDone ? "✓" : ""}</button>
+              <a class="row" href="/item/${esc(target.id)}">
                 <span class="num">${pad2(tIdx + 1)}</span>
                 <span class="rm-title">
                   <b>${esc(topic.title)}</b>
                   ${badges ? `<span class="rm-badges">${badges}</span>` : ""}
                 </span>
-                <span class="meta-r">${conf ? esc(conf) : topic.done ? "done" : "open"}</span>
+                <span class="meta-r">${conf ? esc(conf) : isDone ? "done" : "open"}</span>
               </a>
             </li>`;
         })
