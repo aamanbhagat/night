@@ -368,3 +368,62 @@ export async function deleteUserDeskFile(uid: string, id: string): Promise<void>
   }
   await batch.commit();
 }
+
+export function firestoreDeskBackend(uid: string) {
+  return {
+    uid,
+    read: () => readUserDesk(uid),
+    write: async (bundle: BackupBundle, _revision?: number) => {
+      const res = await commitUserDesk(uid, bundle);
+      if (!res.ok) throw new Error(res.error);
+      return res.desk;
+    },
+    update: async (mutator: (bundle: BackupBundle) => void | Promise<void>) => {
+      const current = await readUserDesk(uid);
+      const next = structuredClone(current.bundle);
+      await mutator(next);
+
+      const puts: Record<string, Array<Record<string, unknown>>> = {};
+      const deletes: Record<string, string[]> = {};
+      const prevMap = current.bundle as unknown as Record<string, unknown>;
+      const nextMap = next as unknown as Record<string, unknown>;
+
+      for (const store of ALLOWED_STORES) {
+        const kf = keyFieldFor(store);
+        const prevRows = Array.isArray(prevMap[store]) ? (prevMap[store] as Array<Record<string, unknown>>) : [];
+        const nextRows = Array.isArray(nextMap[store]) ? (nextMap[store] as Array<Record<string, unknown>>) : [];
+        const prevByKey = new Map<string, string>();
+        for (const r of prevRows) {
+          const k = String(r[kf] ?? "");
+          if (k) prevByKey.set(k, JSON.stringify(r));
+        }
+        const seen = new Set<string>();
+        for (const r of nextRows) {
+          const k = String(r[kf] ?? "");
+          if (!k || (store === "meta" && (k === "deskRevision" || k === "deskOwnerUid"))) continue;
+          seen.add(k);
+          if (prevByKey.get(k) !== JSON.stringify(r)) {
+            (puts[store] ??= []).push(r);
+          }
+        }
+        for (const k of prevByKey.keys()) {
+          if (!seen.has(k) && !(store === "meta" && (k === "deskRevision" || k === "deskOwnerUid"))) {
+            (deletes[store] ??= []).push(k);
+          }
+        }
+      }
+
+      if (Object.keys(puts).length === 0 && Object.keys(deletes).length === 0) {
+        return current;
+      }
+
+      const saved = await applyUserDeskDelta(uid, { puts, deletes });
+      if (!saved.ok) throw new Error(saved.error);
+      return {
+        revision: saved.desk.revision,
+        updatedAt: saved.desk.updatedAt,
+        bundle: { ...emptyBundle(), ...next, version: 4 as const, exportedAt: saved.desk.updatedAt },
+      };
+    },
+  };
+}

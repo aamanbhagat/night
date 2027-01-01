@@ -118,15 +118,23 @@ async function withDeskLock<T>(fn: () => Promise<T>): Promise<T> {
   throw new Error("The desk file is busy.");
 }
 
+import { currentDeskBackend } from "./desk-context";
+
 export async function readDesk(): Promise<DeskFile> {
+  const backend = currentDeskBackend();
+  if (backend) return backend.read();
   return readDeskUnlocked();
 }
 
 export async function writeDesk(bundle: BackupBundle, revision?: number): Promise<DeskFile> {
+  const backend = currentDeskBackend();
+  if (backend) return backend.write(bundle, revision);
   return withDeskLock(() => writeDeskUnlocked(bundle, revision));
 }
 
 export async function updateDesk(mutator: (bundle: BackupBundle) => void | Promise<void>): Promise<DeskFile> {
+  const backend = currentDeskBackend();
+  if (backend) return backend.update(mutator);
   return withDeskLock(async () => {
     const current = await readDeskUnlocked();
     const bundle = structuredClone(current.bundle);
