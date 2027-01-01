@@ -1229,3 +1229,92 @@ mark {
   .page { max-width: none; padding: 0; }
 }
 
+/* Complete topic index on roadmap pages */
+.rm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 14px 0 18px;
+}
+.rm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1.5px solid var(--ink);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 11.5px;
+  text-decoration: none;
+}
+.rm-chip span {
+  color: var(--muted);
+}
+.rm-chip:hover {
+  background: var(--hot);
+  color: #141310;
+}
+.rm-chip:hover span {
+  color: #2b2722;
+}
+.rm-chip.done {
+  background: var(--soft);
+  box-shadow: inset 3px 0 0 var(--hot);
+}
+.rm-sections {
+  display: grid;
+  gap: 18px;
+  margin-top: 14px;
+}
+.rm-section {
+  border: 1.5px solid var(--ink);
+  background: var(--card);
+  scroll-margin-top: 100px;
+}
+.rm-sec-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1.5px solid var(--ink);
+  background: var(--soft);
+  font-weight: 700;
+}
+.rm-sec-head a {
+  text-decoration: none;
+  color: var(--ink);
+}
+.rm-sec-head a:hover {
+  color: var(--hot-text);
+}
+.rm-list {
+  margin: 0;
+  border: 0;
+}
+.rm-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rm-badges {
+  display: inline-flex;
+  gap: 4px;
+}
+.rm-lang {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--ink);
+  background: var(--soft);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.rm-extras {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--soft);
+}
+

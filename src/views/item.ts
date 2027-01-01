@@ -6,6 +6,7 @@ import { buildConceptGraph, buildLinkResolver, extractPrerequisites } from "../g
 import { itemForLang } from "../locale";
 import { renderInline, renderMarkdown, withHeadingIds } from "../markdown";
 import { renderLessonProblems, splitLessonProblems } from "../lesson-problems";
+import { renderRoadmapIndex } from "./roadmap-index";
 import { shelfForTopic } from "../shelf";
 import { renderToc } from "../toc";
 import type {
@@ -280,6 +281,14 @@ export async function renderItem(id: string): Promise<string> {
   const node = graph.byItem.get(item.id) ?? graph.byItem.get((topicAnchor ?? item).id);
   const backlinks = (node?.incoming ?? []).map((bid) => allItems.find((i) => i.id === bid)).filter((x): x is Item => Boolean(x));
 
+  const isRoadmapPage =
+    Boolean(subject) &&
+    item.type === "note" &&
+    item.title.trim().toLowerCase() === "roadmap" &&
+    chapter?.name.trim().toLowerCase() === "roadmap";
+  const roadmapIndexHtml =
+    isRoadmapPage && subject ? renderRoadmapIndex(subject, allChapters, allItems, markById) : "";
+
   const shelf = topicAnchor ? shelfForTopic(topicAnchor, chapterItems) : [];
   const shelfHtml = [];
   for (const piece of shelf) {
@@ -306,12 +315,18 @@ export async function renderItem(id: string): Promise<string> {
             .join(", ")}</div>`
         : ""
     }
-    ${renderToc(rendered?.headings ?? [], split.problems)}
+    ${renderToc(
+      roadmapIndexHtml
+        ? [...(rendered?.headings ?? []), { id: "complete-topic-index", text: "Complete topic index", level: 2 }]
+        : (rendered?.headings ?? []),
+      split.problems,
+    )}
     <section class="block">
       <p class="k">${t("learn")}</p>
       ${item.id === stored.id && getLang() === "hi" && !chapterItems.some((row) => row.lang === "hi" && (row.title === stored.title || row.title.startsWith(stored.title) || stored.title.startsWith(row.title))) ? `<p class="hint">Is topic ka Hinglish version abhi save nahi hai. <a href="/generate">Generate missing Hinglish →</a></p>` : ""}
       ${body}
     </section>
+    ${roadmapIndexHtml}
     ${
       backlinks.length
         ? `<section class="block"><p class="k">// backlinks</p><div class="actions">${backlinks

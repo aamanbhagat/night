@@ -621,6 +621,10 @@ function bindFilters(): void {
       list?.querySelectorAll<HTMLElement>("[data-filter-text]").forEach((row) => {
         row.hidden = Boolean(query) && !(row.dataset.filterText ?? "").includes(query);
       });
+      list?.querySelectorAll<HTMLElement>(".rm-section").forEach((sec) => {
+        const rows = [...sec.querySelectorAll<HTMLElement>("[data-filter-text]")];
+        sec.hidden = Boolean(query) && rows.length > 0 && rows.every((r) => r.hidden);
+      });
     });
   });
 
