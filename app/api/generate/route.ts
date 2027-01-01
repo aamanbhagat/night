@@ -38,6 +38,12 @@ Return JSON only:
 
   if (!cfg.ready) return NextResponse.json({ brief, ready: false, provider: cfg.provider, model: cfg.model }, { status: 503 });
 
+  const { requireUser } = await import("../../../src/server/firebase-admin");
+  const user = await requireUser(request);
+  if (!user) {
+    return NextResponse.json({ error: "Sign in with Google to generate lessons.", brief }, { status: 401 });
+  }
+
   if (body.stream) {
     return sseAiResponse(brief);
   }

@@ -126,6 +126,10 @@ export function renderChrome(route: Route, main: string): string {
           <button type="button" class="mini" data-conflict-remote>Use remote</button>
         </span>
       </div>
+      <div class="auth-bar" id="auth-bar" hidden role="alert">
+        <span data-auth-text></span>
+        <span class="tt-actions" data-auth-actions></span>
+      </div>
       <header class="top">
         <a class="brand" href="/"><b>night</b><span class="slash"> / ${crumb(route)}</span></a>
         <nav class="menu" aria-label="Main">
@@ -142,6 +146,9 @@ export function renderChrome(route: Route, main: string): string {
           <button type="button" class="mini" data-open-palette title="Command palette (Cmd/Ctrl+K)">⌘K</button>
           <button type="button" class="mini" data-theme-toggle aria-pressed="${dark}" title="Toggle dark mode">${dark ? "☀ light" : "☾ dark"}</button>
           ${langToggleHtml()}
+          <span class="auth-slot" data-auth-slot>
+            <button type="button" class="mini" data-google-signin>Sign in</button>
+          </span>
           <a class="learn" href="/timer"${navCurrent(route, "timer")}>${t("timer")}</a>
         </nav>
       </header>

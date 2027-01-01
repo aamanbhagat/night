@@ -50,6 +50,7 @@ import {
 import { bindPlots } from "./diagrams";
 import { answerActiveExam, buildMockExam, createExamSession, finalizeExam, getActiveExam, saveActiveExam } from "./exams";
 import { exportAnkiTsv, exportFlashCsv, exportTimetableIcs } from "./exports";
+import { authFetch, clearAuthNotice, getAuthNotice, getCurrentUser, normalizeLocalhost, signInWithGoogle, signOutUser } from "./firebase";
 import { getLang, setLang, t } from "./i18n";
 import { importIndexesIfNeeded } from "./indexes";
 import { importShelfText } from "./import-shelf";
@@ -63,7 +64,7 @@ import type { SearchFilters } from "./search";
 import { indexTopics } from "./shelf";
 import { go, parseHash, renderChrome, type Route } from "./shell";
 import { gradeReview, type Grade } from "./srs";
-import { acceptRemoteOnConflict, getSyncConflict, keepLocalOnConflict, pullDeskIfNewer, pushDesk, startDeskSync } from "./sync";
+import { acceptRemoteOnConflict, getSyncConflict, getSyncStatus, keepLocalOnConflict, pullDeskIfNewer, pushDesk, startDeskSync } from "./sync";
 import { applyTheme, getTheme, toggleTheme } from "./theme";
 import { formatClock, getTimer, onTimer, pauseTimer, resetTimer, setDurations, startTimer } from "./timer";
 import { bindToc } from "./toc";
@@ -187,6 +188,47 @@ function paintConflictBanner(): void {
   if (text) text.textContent = `Sync conflict merged (${conflict.count} item${conflict.count === 1 ? "" : "s"} changed both locally and remotely).`;
 }
 
+function paintAuthUi(): void {
+  const slot = app.querySelector<HTMLElement>("[data-auth-slot]");
+  const status = getSyncStatus();
+  if (slot) {
+    if (status.signedIn) {
+      const label = (status.displayName || status.email || "Account").replace(/[<>&"]/g, "");
+      const title = (status.email || "").replace(/[<>&"]/g, "");
+      slot.innerHTML = `<span class="auth-pill" title="${title}">${label}${status.syncing ? " · …" : ""}</span><button type="button" class="mini" data-google-signout>Sign out</button>`;
+    } else {
+      slot.innerHTML = `<button type="button" class="mini" data-google-signin>Sign in</button>`;
+    }
+  }
+  const bar = app.querySelector<HTMLElement>("#auth-bar");
+  const text = app.querySelector<HTMLElement>("[data-auth-text]");
+  const actions = app.querySelector<HTMLElement>("[data-auth-actions]");
+  if (!bar || !text || !actions) return;
+  const notice = getAuthNotice();
+  if (notice) {
+    bar.hidden = false;
+    text.textContent = notice.message;
+    actions.innerHTML = notice.openInBrowserUrl
+      ? `<a class="mini" href="${notice.openInBrowserUrl.replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer">Open in Browser to Sign In</a><button type="button" class="mini" data-auth-dismiss>Dismiss</button>`
+      : `<button type="button" class="mini" data-auth-dismiss>Dismiss</button>`;
+    return;
+  }
+  if (status.error) {
+    bar.hidden = false;
+    text.textContent = status.error;
+    actions.innerHTML = `<button type="button" class="mini" data-retry-sync>Retry sync</button>`;
+    return;
+  }
+  bar.hidden = true;
+}
+
+async function ensureSignedIn(): Promise<boolean> {
+  if (getCurrentUser()) return true;
+  const user = await signInWithGoogle();
+  paintAuthUi();
+  return Boolean(user);
+}
+
 let openItem = "";
 let lastPath = "";
 
@@ -210,6 +252,7 @@ async function render(keepScroll = false): Promise<void> {
     bindToc();
     bindPlots(app);
     paintConflictBanner();
+    paintAuthUi();
     if (route.name === "play") restorePlay();
     document.body.classList.toggle("focus-mode", sessionStorage.getItem("night-focus") === "1");
     if (route.name === "item") {
@@ -268,27 +311,32 @@ async function onSubmit(event: Event): Promise<void> {
   event.preventDefault();
 
   if (form.matches("[data-add-subject]")) {
+    if (!(await ensureSignedIn())) return;
     await addSubject(formValue(form, "name"));
     await render();
     return;
   }
   if (form.dataset.addChapter) {
+    if (!(await ensureSignedIn())) return;
     const chapter = await addChapter(form.dataset.addChapter, formValue(form, "name"));
     go(`/s/${form.dataset.addChapter}/c/${chapter.id}`);
     return;
   }
   if (form.dataset.addItem) {
+    if (!(await ensureSignedIn())) return;
     const type = formValue(form, "type") as ItemType;
     const item = await addItem(form.dataset.addItem, type, formValue(form, "title"), emptyPayload(type));
     go(`/item/${item.id}`);
     return;
   }
   if (form.dataset.saveItem) {
+    if (!(await ensureSignedIn())) return;
     await saveItemForm(form, form.dataset.saveItem);
     await render();
     return;
   }
   if (form.matches("[data-add-plan]")) {
+    if (!(await ensureSignedIn())) return;
     await savePlanBlock({
       id: uid(),
       day: Number(formValue(form, "day")),
@@ -397,6 +445,7 @@ async function onSubmit(event: Event): Promise<void> {
     return;
   }
   if (form.matches("[data-import]")) {
+    if (!(await ensureSignedIn())) return;
     const input = form.elements.namedItem("file");
     const file = input instanceof HTMLInputElement ? input.files?.[0] : undefined;
     const msg = app.querySelector("[data-backup-msg]");
@@ -438,6 +487,7 @@ async function onSubmit(event: Event): Promise<void> {
     return;
   }
   if (form.matches("[data-shelf-import]")) {
+    if (!(await ensureSignedIn())) return;
     const msg = app.querySelector("[data-shelf-msg]");
     const input = form.elements.namedItem("files");
     const files = input instanceof HTMLInputElement ? [...(input.files ?? [])] : [];
@@ -816,6 +866,28 @@ async function onClick(event: Event): Promise<void> {
     await openPalette();
     return;
   }
+  if (button.matches("[data-google-signin]")) {
+    button.disabled = true;
+    await signInWithGoogle();
+    paintAuthUi();
+    button.disabled = false;
+    return;
+  }
+  if (button.matches("[data-google-signout]")) {
+    await signOutUser();
+    paintAuthUi();
+    return;
+  }
+  if (button.matches("[data-auth-dismiss]")) {
+    clearAuthNotice();
+    paintAuthUi();
+    return;
+  }
+  if (button.matches("[data-retry-sync]")) {
+    await pushDesk();
+    paintAuthUi();
+    return;
+  }
   if (button.matches("[data-theme-toggle]")) {
     toggleTheme();
     await render(true);
@@ -1023,7 +1095,7 @@ async function onClick(event: Event): Promise<void> {
     if (!item || !prompt) return;
     prompt.textContent = "Writing a question…";
     try {
-      const response = await fetch("/api/duck", {
+      const response = await authFetch("/api/duck", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ topic: item.title, mode: "question", context: item.title, language: getLang() }),
@@ -1428,7 +1500,7 @@ async function fetchAiWithStream(
   payload: Record<string, unknown>,
   onDelta?: (partial: string) => void,
 ): Promise<{ text: string; ok: boolean; error?: string }> {
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, stream: true }),
@@ -1889,6 +1961,7 @@ async function nextTopicInChapter(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  if (normalizeLocalhost()) return;
   try {
     applyTheme(getTheme());
     if ("serviceWorker" in navigator) {
@@ -1932,6 +2005,7 @@ async function boot(): Promise<void> {
     });
     window.addEventListener("night:navigate", () => void render());
     window.addEventListener("night:conflict", () => paintConflictBanner());
+    window.addEventListener("night:auth", () => paintAuthUi());
     window.addEventListener("night:timer-ui", () => refreshTimerChrome());
     window.addEventListener("keydown", (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {

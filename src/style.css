@@ -888,8 +888,9 @@ body.focus-mode .lang { display: inline-flex; }
 }
 :root[data-theme="dark"] .graph-node rect { fill: #24211c; }
 
-/* Conflict banner */
-.conflict-bar {
+/* Conflict & auth bars */
+.conflict-bar,
+.auth-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -902,6 +903,32 @@ body.focus-mode .lang { display: inline-flex; }
   border: 1.5px solid var(--ink);
   font-size: 12px;
   font-weight: 700;
+}
+.auth-bar {
+  background: var(--soft);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--hot);
+}
+.auth-bar a.mini {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  background: var(--hot);
+  color: #141310;
+  border-color: var(--ink);
+}
+.auth-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.auth-pill {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Wikilinks, prerequisites, badges */

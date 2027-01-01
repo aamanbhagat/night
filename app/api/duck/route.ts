@@ -15,6 +15,8 @@ type DuckBody = {
   stream?: boolean;
 };
 
+import { requireUser } from "../../../src/server/firebase-admin";
+
 export async function POST(request: Request) {
   const cfg = resolveAiConfig();
   if (!cfg.ready) {
@@ -22,6 +24,10 @@ export async function POST(request: Request) {
       { error: "Add an AI key (XAI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OLLAMA_BASE_URL) to .env and restart the desk." },
       { status: 503 },
     );
+  }
+  const user = await requireUser(request);
+  if (!user) {
+    return NextResponse.json({ error: "Sign in with Google to use AI checking." }, { status: 401 });
   }
 
   const body = (await request.json()) as DuckBody;

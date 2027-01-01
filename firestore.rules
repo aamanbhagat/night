@@ -1,0 +1,421 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   Collection deskRecords (ID: {ownerId}_{store}_{sha256_40hex}) ->
+//     ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//     store: string (required, immutable, enum of 17 study desk store names)
+//     recordKey: string (required, immutable, size 1..256; != 'deskRevision' for meta)
+//     payload: map (required, strict per-store & per-item-type schema, primary key == recordKey, size bounds)
+//     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
+//   Collection deskFileChunks (ID: {ownerId}_{sha256_24hex}_{index}) ->
+//     ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//     fileId: string (required, immutable, matches ^[a-zA-Z0-9._-]+$, not '.' or '..', size 1..128)
+//     index: int (required, immutable, 0..18, < total)
+//     total: int (required, immutable, 1..19)
+//     name: string (required, size 1..256)
+//     mime: string (required, strict type/subtype + optional k=v params, size 3..128)
+//     size: int (required, 0..6291456)
+//     data: string (required, base64 chunk, size <= 450000)
+//     updatedAt: int (required, 0 <= updatedAt <= request.time.toMillis() + 300000; epoch ms)
+//
+// Access Matrix:
+//   Collection deskRecords ->
+//     get: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
+//     list: authenticated owner (where ownerId == request.auth.uid)
+//     create: authenticated owner (ownerId == request.auth.uid, valid schema, doc ID {uid}_{store}_{40hex})
+//     update: authenticated owner (ownerId/store/recordKey immutable, valid schema, doc ID matches)
+//     delete: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
+//   Collection deskFileChunks ->
+//     get: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
+//     list: authenticated owner (where ownerId == request.auth.uid)
+//     create: authenticated owner (ownerId == request.auth.uid, valid schema, doc ID {uid}_{24hex}_{index})
+//     update: authenticated owner (ownerId/fileId/index/total immutable, valid schema, doc ID matches)
+//     delete: authenticated owner (ownerId == request.auth.uid), or missing doc prefixed with caller's uid
+//   All other paths -> denied by default.
+//
+// Note: Firestore Rules CEL cannot iterate arbitrary-length lists (e.g. meta.value,
+// ducks.messages, examHistory.weakItemIds, quiz.choices); those are bounded by list
+// length and Firestore's 1 MiB document cap. The backend Admin SDK API enforces
+// matching per-store validation and hard stream byte caps.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+    }
+
+    function isCreatingOwned() {
+      return isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function hasCallerPrefix(docId) {
+      return isAuthenticated()
+        && docId.size() > request.auth.uid.size() + 1
+        && docId.size() <= 300
+        && docId[0:request.auth.uid.size() + 1] == request.auth.uid + '_';
+    }
+
+    function hasRecordDocIdFormat(docId, store) {
+      return hasCallerPrefix(docId)
+        && docId.size() == request.auth.uid.size() + 1 + store.size() + 1 + 40
+        && docId[request.auth.uid.size() + 1 : request.auth.uid.size() + 1 + store.size() + 1] == store + '_'
+        && docId[docId.size() - 40 : docId.size()].matches('^[a-f0-9]{40}$');
+    }
+
+    function hasChunkDocIdFormat(docId, index) {
+      return hasCallerPrefix(docId)
+        && docId.size() == request.auth.uid.size() + 26 + string(index).size()
+        && docId[request.auth.uid.size() + 1 : request.auth.uid.size() + 25].matches('^[a-f0-9]{24}$')
+        && docId[docId.size() - string(index).size() - 1 : docId.size()] == '_' + string(index);
+    }
+
+    function isValidTimestampMs(value) {
+      return value is int && value >= 0 && value <= request.time.toMillis() + 300000;
+    }
+
+    function isNum(value) {
+      return (value is int || value is float) && value >= -1000000000 && value <= 100000000000000;
+    }
+
+    function isNonNegInt(value) {
+      return value is int && value >= 0 && value <= 1000000000000;
+    }
+
+    function isValidMime(mime) {
+      return mime is string
+        && mime.size() >= 3
+        && mime.size() <= 128
+        && mime.matches('^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+(; *[a-zA-Z0-9.+_-]+=[a-zA-Z0-9.+_-]+)*$');
+    }
+
+    function isValidUrlOrEmpty(url) {
+      return url is string && url.size() <= 2048 && (url == '' || url.matches('^https?://.*'));
+    }
+
+    function isOptStr(m, key, maxLen) {
+      return !(key in m) || m[key] == null || (m[key] is string && m[key].size() <= maxLen);
+    }
+
+    function isStr(m, key, maxLen) {
+      return (key in m) && m[key] is string && m[key].size() <= maxLen;
+    }
+
+    function isOptNum(m, key) {
+      return !(key in m) || m[key] == null || isNum(m[key]);
+    }
+
+    function isOptNonNegInt(m, key) {
+      return !(key in m) || m[key] == null || isNonNegInt(m[key]);
+    }
+
+    function isOptBool(m, key) {
+      return !(key in m) || m[key] == null || m[key] is bool;
+    }
+
+    function isOptList(m, key, maxLen) {
+      return !(key in m) || m[key] == null || (m[key] is list && m[key].size() <= maxLen);
+    }
+
+    function isOptDuckCheck(m, key) {
+      return !(key in m)
+        || m[key] == null
+        || (m[key] is map
+          && m[key].keys().hasAll(['score', 'verdict', 'errors', 'missed', 'problems', 'strengths', 'next'])
+          && m[key].keys().hasOnly(['score', 'verdict', 'errors', 'missed', 'problems', 'strengths', 'next', 'followUp'])
+          && isNum(m[key].score)
+          && isStr(m[key], 'verdict', 4000)
+          && m[key].errors is list && m[key].errors.size() <= 50
+          && m[key].missed is list && m[key].missed.size() <= 50
+          && m[key].problems is list && m[key].problems.size() <= 50
+          && m[key].strengths is list && m[key].strengths.size() <= 50
+          && isStr(m[key], 'next', 4000)
+          && isOptStr(m[key], 'followUp', 4000));
+    }
+
+    function isValidStore(store) {
+      return store in [
+        'subjects',
+        'chapters',
+        'items',
+        'reviews',
+        'sessions',
+        'plan',
+        'files',
+        'stats',
+        'meta',
+        'marks',
+        'mistakes',
+        'topicReviews',
+        'ducks',
+        'examHistory',
+        'snippets',
+        'attempts',
+        'reviewLogs'
+      ];
+    }
+
+    function isValidItemPayload(type, p) {
+      return p is map && (
+        (type == 'note'
+          && p.keys().hasAll(['markdown']) && p.keys().hasOnly(['markdown'])
+          && isStr(p, 'markdown', 250000))
+        || (type == 'formula'
+          && p.keys().hasAll(['expression', 'meaning']) && p.keys().hasOnly(['expression', 'meaning'])
+          && isStr(p, 'expression', 4000) && isStr(p, 'meaning', 8000))
+        || (type == 'link'
+          && p.keys().hasAll(['url', 'note']) && p.keys().hasOnly(['url', 'note'])
+          && isValidUrlOrEmpty(p.url) && isStr(p, 'note', 4000))
+        || (type == 'flash'
+          && p.keys().hasAll(['front', 'back']) && p.keys().hasOnly(['front', 'back'])
+          && isStr(p, 'front', 8000) && isStr(p, 'back', 20000))
+        || (type == 'quiz'
+          && p.keys().hasAll(['kind', 'prompt', 'choices', 'answer']) && p.keys().hasOnly(['kind', 'prompt', 'choices', 'answer'])
+          && p.kind in ['mcq', 'short']
+          && isStr(p, 'prompt', 20000)
+          && p.choices is list && p.choices.size() <= 20
+          && isStr(p, 'answer', 8000))
+        || (type == 'problem'
+          && p.keys().hasAll(['prompt', 'solution']) && p.keys().hasOnly(['prompt', 'solution'])
+          && isStr(p, 'prompt', 20000) && isStr(p, 'solution', 40000))
+        || (type == 'file'
+          && p.keys().hasAll(['fileId', 'filename', 'mime', 'size']) && p.keys().hasOnly(['fileId', 'filename', 'mime', 'size'])
+          && isStr(p, 'fileId', 128) && isStr(p, 'filename', 256)
+          && (p.mime == '' || isValidMime(p.mime))
+          && isNonNegInt(p.size) && p.size <= 6291456)
+        || (type == 'topic'
+          && p.keys().hasAll(['detail']) && p.keys().hasOnly(['detail'])
+          && isStr(p, 'detail', 250000))
+      );
+    }
+
+    function isValidPayloadForStore(store, k, p) {
+      return (store == 'subjects'
+          && p.keys().hasAll(['id', 'name', 'order', 'createdAt'])
+          && p.keys().hasOnly(['id', 'name', 'order', 'createdAt', 'updatedAt'])
+          && p.id == k
+          && isStr(p, 'name', 200)
+          && isNum(p.order)
+          && isNum(p.createdAt)
+          && isOptNum(p, 'updatedAt'))
+        || (store == 'chapters'
+          && p.keys().hasAll(['id', 'subjectId', 'name', 'order', 'createdAt'])
+          && p.keys().hasOnly(['id', 'subjectId', 'name', 'order', 'createdAt', 'updatedAt'])
+          && p.id == k
+          && isStr(p, 'subjectId', 128)
+          && isStr(p, 'name', 300)
+          && isNum(p.order)
+          && isNum(p.createdAt)
+          && isOptNum(p, 'updatedAt'))
+        || (store == 'items'
+          && p.keys().hasAll(['id', 'chapterId', 'type', 'title', 'order', 'done', 'createdAt', 'updatedAt', 'payload'])
+          && p.keys().hasOnly(['id', 'chapterId', 'type', 'title', 'order', 'done', 'createdAt', 'updatedAt', 'payload', 'lang', 'pairKey'])
+          && p.id == k
+          && isStr(p, 'chapterId', 128)
+          && isStr(p, 'title', 500)
+          && isNum(p.order)
+          && p.done is bool
+          && isNum(p.createdAt)
+          && isNum(p.updatedAt)
+          && isValidItemPayload(p.type, p.payload)
+          && (!('lang' in p) || p.lang == null || p.lang in ['en', 'hi'])
+          && isOptStr(p, 'pairKey', 200))
+        || (store == 'reviews'
+          && p.keys().hasAll(['itemId', 'due', 'interval', 'ease', 'reps'])
+          && p.keys().hasOnly(['itemId', 'due', 'interval', 'ease', 'reps', 'stability', 'difficulty', 'lapses', 'state', 'lastReview', 'updatedAt'])
+          && p.itemId == k
+          && isNum(p.due) && isNum(p.interval) && isNum(p.ease) && isNonNegInt(p.reps)
+          && isOptNum(p, 'stability') && isOptNum(p, 'difficulty') && isOptNonNegInt(p, 'lapses')
+          && (!('state' in p) || p.state == null || p.state in ['new', 'learning', 'review', 'relearning'])
+          && isOptNum(p, 'lastReview') && isOptNum(p, 'updatedAt'))
+        || (store == 'sessions'
+          && p.keys().hasAll(['id', 'startedAt', 'minutes', 'kind'])
+          && p.keys().hasOnly(['id', 'startedAt', 'minutes', 'kind', 'subjectId', 'chapterId', 'itemId'])
+          && p.id == k
+          && isNum(p.startedAt) && isNum(p.minutes)
+          && p.kind in ['focus', 'break']
+          && isOptStr(p, 'subjectId', 128) && isOptStr(p, 'chapterId', 128) && isOptStr(p, 'itemId', 128))
+        || (store == 'plan'
+          && p.keys().hasAll(['id', 'day', 'start', 'end', 'title', 'subjectId'])
+          && p.keys().hasOnly(['id', 'day', 'start', 'end', 'title', 'subjectId', 'chapterId', 'itemId', 'kind', 'doneDate', 'updatedAt'])
+          && p.id == k
+          && p.day is int && p.day >= 0 && p.day <= 6
+          && isStr(p, 'start', 16) && isStr(p, 'end', 16) && isStr(p, 'title', 200) && isStr(p, 'subjectId', 128)
+          && isOptStr(p, 'chapterId', 128) && isOptStr(p, 'itemId', 128)
+          && (!('kind' in p) || p.kind == null || p.kind in ['study', 'revision', 'duck'])
+          && isOptStr(p, 'doneDate', 20) && isOptNum(p, 'updatedAt'))
+        || (store == 'files'
+          && p.keys().hasAll(['id', 'name', 'mime'])
+          && p.keys().hasOnly(['id', 'name', 'mime', 'size', 'external', 'data'])
+          && p.id == k
+          && isStr(p, 'name', 256)
+          && isValidMime(p.mime)
+          && isOptNonNegInt(p, 'size') && isOptBool(p, 'external') && isOptStr(p, 'data', 200))
+        || (store == 'stats'
+          && p.keys().hasAll(['itemId', 'right', 'wrong', 'lastAt', 'lastWrong'])
+          && p.keys().hasOnly(['itemId', 'right', 'wrong', 'lastAt', 'lastWrong'])
+          && p.itemId == k
+          && isNonNegInt(p.right) && isNonNegInt(p.wrong) && isNum(p.lastAt) && p.lastWrong is bool)
+        || (store == 'meta'
+          && p.keys().hasAll(['key', 'value'])
+          && p.keys().hasOnly(['key', 'value'])
+          && p.key == k
+          && p.key != 'deskRevision'
+          && (p.value == null
+            || (p.value is string && p.value.size() <= 20000)
+            || isNum(p.value)
+            || p.value is bool
+            || (p.value is list && p.value.size() <= 1000)
+            || (p.value is map && p.value.keys().size() <= 20)))
+        || (store == 'marks'
+          && p.keys().hasAll(['itemId', 'confidence', 'at'])
+          && p.keys().hasOnly(['itemId', 'confidence', 'at'])
+          && p.itemId == k
+          && p.confidence in ['solid', 'shaky', 'guessed']
+          && isNum(p.at))
+        || (store == 'mistakes'
+          && p.keys().hasAll(['id', 'itemId', 'title', 'given', 'expected', 'note', 'createdAt', 'resolved'])
+          && p.keys().hasOnly(['id', 'itemId', 'title', 'given', 'expected', 'note', 'createdAt', 'resolved'])
+          && p.id == k
+          && isStr(p, 'itemId', 128) && isStr(p, 'title', 300) && isStr(p, 'given', 4000)
+          && isStr(p, 'expected', 4000) && isStr(p, 'note', 4000)
+          && isNum(p.createdAt) && p.resolved is bool)
+        || (store == 'topicReviews'
+          && p.keys().hasAll(['itemId', 'due', 'interval', 'reps'])
+          && p.keys().hasOnly(['itemId', 'due', 'interval', 'reps', 'stability', 'difficulty', 'lapses', 'state', 'lastReview', 'updatedAt'])
+          && p.itemId == k
+          && isNum(p.due) && isNum(p.interval) && isNonNegInt(p.reps)
+          && isOptNum(p, 'stability') && isOptNum(p, 'difficulty') && isOptNonNegInt(p, 'lapses')
+          && (!('state' in p) || p.state == null || p.state in ['new', 'learning', 'review', 'relearning'])
+          && isOptNum(p, 'lastReview') && isOptNum(p, 'updatedAt'))
+        || (store == 'ducks'
+          && p.keys().hasAll(['id', 'itemId', 'topic', 'answer', 'createdAt', 'result', 'raw'])
+          && p.keys().hasOnly(['id', 'itemId', 'topic', 'answer', 'createdAt', 'result', 'raw', 'mode', 'messages'])
+          && p.id == k
+          && isStr(p, 'itemId', 128) && isStr(p, 'topic', 300) && isStr(p, 'answer', 30000)
+          && isNum(p.createdAt) && isOptDuckCheck(p, 'result') && isStr(p, 'raw', 40000)
+          && isOptStr(p, 'mode', 24) && isOptList(p, 'messages', 100))
+        || (store == 'examHistory'
+          && p.keys().hasAll(['id', 'scope', 'label', 'right', 'total', 'accuracy', 'durationSec', 'completedAt', 'weakItemIds', 'weakTopics'])
+          && p.keys().hasOnly(['id', 'scope', 'label', 'right', 'total', 'accuracy', 'durationSec', 'completedAt', 'weakItemIds', 'weakTopics'])
+          && p.id == k
+          && isStr(p, 'scope', 128) && isStr(p, 'label', 200)
+          && isNonNegInt(p.right) && isNonNegInt(p.total) && isNum(p.accuracy) && isNum(p.durationSec) && isNum(p.completedAt)
+          && p.weakItemIds is list && p.weakItemIds.size() <= 200
+          && p.weakTopics is list && p.weakTopics.size() <= 200)
+        || (store == 'snippets'
+          && p.keys().hasAll(['id', 'lang', 'title', 'code', 'updatedAt'])
+          && p.keys().hasOnly(['id', 'lang', 'title', 'code', 'chapterId', 'itemId', 'updatedAt'])
+          && p.id == k
+          && p.lang in ['js', 'py', 'rs']
+          && isStr(p, 'title', 200) && isStr(p, 'code', 50000)
+          && isOptStr(p, 'chapterId', 128) && isOptStr(p, 'itemId', 128) && isNum(p.updatedAt))
+        || (store == 'attempts'
+          && p.keys().hasAll(['key', 'itemId', 'problemIndex', 'text', 'updatedAt'])
+          && p.keys().hasOnly(['key', 'itemId', 'problemIndex', 'text', 'status', 'feedback', 'updatedAt'])
+          && p.key == k
+          && isStr(p, 'itemId', 128) && isNonNegInt(p.problemIndex) && isStr(p, 'text', 50000)
+          && (!('status' in p) || p.status == null || p.status in ['open', 'got', 'missed'])
+          && isOptDuckCheck(p, 'feedback') && isNum(p.updatedAt))
+        || (store == 'reviewLogs'
+          && p.keys().hasAll(['id', 'itemId', 'kind', 'grade', 'at'])
+          && p.keys().hasOnly(['id', 'itemId', 'kind', 'grade', 'at', 'subjectId', 'correct'])
+          && p.id == k
+          && isStr(p, 'itemId', 128)
+          && p.kind in ['flash', 'topic', 'cloze', 'quiz', 'exam']
+          && p.grade in ['again', 'hard', 'good', 'easy']
+          && isNum(p.at) && isOptStr(p, 'subjectId', 128) && isOptBool(p, 'correct'));
+    }
+
+    function isValidDeskRecord(data) {
+      return hasRequiredFields(['ownerId', 'store', 'recordKey', 'payload', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'store', 'recordKey', 'payload', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() > 0
+        && data.ownerId.size() <= 128
+        && isValidStore(data.store)
+        && data.recordKey is string
+        && data.recordKey.size() > 0
+        && data.recordKey.size() <= 256
+        && !(data.store == 'meta' && data.recordKey == 'deskRevision')
+        && data.payload is map
+        && isValidPayloadForStore(data.store, data.recordKey, data.payload)
+        && isValidTimestampMs(data.updatedAt);
+    }
+
+    function isValidDeskFileChunk(data) {
+      return hasRequiredFields(['ownerId', 'fileId', 'index', 'total', 'name', 'mime', 'size', 'data', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'fileId', 'index', 'total', 'name', 'mime', 'size', 'data', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() > 0
+        && data.ownerId.size() <= 128
+        && data.fileId is string
+        && data.fileId.size() > 0
+        && data.fileId.size() <= 128
+        && !(data.fileId in ['.', '..'])
+        && data.fileId.matches('^[a-zA-Z0-9._-]+$')
+        && data.index is int
+        && data.index >= 0
+        && data.index < 19
+        && data.total is int
+        && data.total >= 1
+        && data.total <= 19
+        && data.index < data.total
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 256
+        && isValidMime(data.mime)
+        && data.size is int
+        && data.size >= 0
+        && data.size <= 6291456
+        && data.data is string
+        && data.data.size() <= 450000
+        && isValidTimestampMs(data.updatedAt);
+    }
+
+    match /deskRecords/{recordId} {
+      allow get: if (resource == null && hasCallerPrefix(recordId)) || isDocOwner();
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isCreatingOwned()
+        && isValidDeskRecord(request.resource.data)
+        && hasRecordDocIdFormat(recordId, request.resource.data.store);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'store', 'recordKey'])
+        && isValidDeskRecord(request.resource.data)
+        && hasRecordDocIdFormat(recordId, request.resource.data.store);
+      allow delete: if (resource == null && hasCallerPrefix(recordId)) || isDocOwner();
+    }
+
+    match /deskFileChunks/{chunkId} {
+      allow get: if (resource == null && hasCallerPrefix(chunkId)) || isDocOwner();
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isCreatingOwned()
+        && isValidDeskFileChunk(request.resource.data)
+        && hasChunkDocIdFormat(chunkId, request.resource.data.index);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['ownerId', 'fileId', 'index', 'total'])
+        && isValidDeskFileChunk(request.resource.data)
+        && hasChunkDocIdFormat(chunkId, request.resource.data.index);
+      allow delete: if (resource == null && hasCallerPrefix(chunkId)) || isDocOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

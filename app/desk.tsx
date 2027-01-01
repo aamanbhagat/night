@@ -68,6 +68,9 @@ function Chrome({ path, children }: { path: string; children: React.ReactNode })
               Hinglish
             </button>
           </span>
+          <span className="auth-slot">
+            <button type="button" className="mini">Sign in</button>
+          </span>
           <a className="learn" href="/timer" aria-current={current(path, "/timer")}>
             TIMER
           </a>
@@ -75,7 +78,7 @@ function Chrome({ path, children }: { path: string; children: React.ReactNode })
       </header>
       <main id="main">{children}</main>
       <footer>
-        <span>© night · local only</span>
+        <span>© night · personal study desk</span>
         <nav aria-label="Footer">
           <a href="/">desk</a>
           <a href="/stats">stats</a>
@@ -97,15 +100,15 @@ function routeLead(path: string): { kicker: string; title: React.ReactNode; sub:
   if (path.startsWith("/plan")) return { kicker: "// timetable", title: <>The week, <span>hour by hour.</span></>, sub: "Today is marked in orange. The line is the current time." };
   if (path.startsWith("/revise")) return { kicker: "// revision", title: <>Nothing due <span>right now.</span></>, sub: "Rate a topic after a self-check. Shaky and guessed topics come back the same day." };
   if (path.startsWith("/duck")) return { kicker: "// rubber duck", title: <>Say it to the <span>duck.</span></>, sub: "Write the answer as if you were teaching it." };
-  if (path.startsWith("/play")) return { kicker: "// playground", title: <>Run it, then <span>read the output.</span></>, sub: "JavaScript and Python run here. Rust stays an editor." };
+  if (path.startsWith("/play")) return { kicker: "// playground", title: <>Run it, then <span>read the output.</span></>, sub: "JavaScript, Python, and Rust run here." };
   if (path.startsWith("/search")) return { kicker: "// search", title: <>Find a <span>line.</span></>, sub: "Type a word from a title, note, card, or question." };
-  if (path.startsWith("/backup")) return { kicker: "// backup", title: <>Take the desk <span>with you.</span></>, sub: "Everything lives in this browser." };
+  if (path.startsWith("/backup")) return { kicker: "// backup", title: <>Take the desk <span>with you.</span></>, sub: "Export or import your full desk anytime." };
   if (path.startsWith("/generate")) return { kicker: "// generate", title: <>Make a shelf <span>for one topic.</span></>, sub: "Write a note, cards, quiz, problem, and study methods in English or Hinglish." };
   if (path.startsWith("/timer")) return { kicker: "// timer", title: <>Sit down. <span>Start the clock.</span></>, sub: "A finished focus block writes minutes to the log and keeps the streak alive." };
-  if (path.startsWith("/item/")) return { kicker: "// study", title: "Open the topic.", sub: "The shelf is loading from this browser." };
-  if (path.includes("/c/")) return { kicker: "// study", title: "Open the chapter.", sub: "The shelf is loading from this browser." };
-  if (path.startsWith("/s/")) return { kicker: "// study", title: "Open the subject.", sub: "The shelf is loading from this browser." };
-  return { kicker: "// night", title: "Open the desk.", sub: "The shelves are loading from this browser." };
+  if (path.startsWith("/item/")) return { kicker: "// study", title: "Open the topic.", sub: "The shelf is loading." };
+  if (path.includes("/c/")) return { kicker: "// study", title: "Open the chapter.", sub: "The shelf is loading." };
+  if (path.startsWith("/s/")) return { kicker: "// study", title: "Open the subject.", sub: "The shelf is loading." };
+  return { kicker: "// night", title: "Open the desk.", sub: "The shelves are loading." };
 }
 
 function HomeMain() {
@@ -113,7 +116,7 @@ function HomeMain() {
     <>
       <section className="hero">
         <div>
-          <p className="kicker">// night / personal desk · local only</p>
+          <p className="kicker">// night / personal study desk</p>
           <h1>
             Study until <span>it is solid.</span>
           </h1>
@@ -123,7 +126,7 @@ function HomeMain() {
               <span>Open a subject</span>
               <span aria-hidden="true">→</span>
             </a>
-            <p className="trust">No sign-up · stays in this browser</p>
+            <p className="trust">Sign in with Google to save and sync across devices</p>
           </div>
         </div>
         <aside className="facts">

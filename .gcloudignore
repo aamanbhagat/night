@@ -1,0 +1,17 @@
+.git/
+.env
+.env.*
+!.env.example
+.next/cache/
+node_modules/.cache/
+.cache/
+.turbo/
+coverage/
+data/
+*.map
+*.d.ts
+*.tsbuildinfo
+*.log
+.vscode/
+.idea/
+.DS_Store
