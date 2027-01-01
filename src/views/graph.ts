@@ -1,4 +1,5 @@
 import { listChapters, listItems, listMarks, listSubjects } from "../db";
+import { wrapSvgLines } from "../diagrams";
 import { buildConceptGraph } from "../graph";
 import { esc } from "../util";
 
@@ -18,19 +19,35 @@ export async function renderGraph(selectedSubject = ""): Promise<string> {
   const shownIds = new Set(shown.map((n) => n.item.id));
   const shownEdges = graph.edges.filter((e) => shownIds.has(e.from) && shownIds.has(e.to));
 
-  const w = 960;
-  const h = shown.length > 14 ? 620 : 500;
+  const fontSize = 10.5;
+  const lineH = 14;
+  const nodeMeta = shown.map((n) => {
+    const lines = wrapSvgLines(n.item.title, 24);
+    const longest = lines.reduce((m, l) => Math.max(m, l.length), 0);
+    const bw = Math.max(136, Math.ceil(longest * fontSize * 0.65) + 22);
+    const bh = Math.max(36, lines.length * lineH + 16);
+    return { n, lines, bw, bh };
+  });
+  const maxBw = nodeMeta.reduce((m, x) => Math.max(m, x.bw), 136);
+  const maxBh = nodeMeta.reduce((m, x) => Math.max(m, x.bh), 36);
+
+  const cols = 4;
+  const rows = Math.max(1, Math.ceil(shown.length / cols));
+  const w =
+    shownEdges.length === 0
+      ? Math.max(960, cols * (maxBw + 28) + 60)
+      : Math.max(1060, maxBw * 4 + 220);
+  const h =
+    shownEdges.length === 0
+      ? Math.max(460, rows * (maxBh + 34) + 60)
+      : Math.max(shown.length > 14 ? 680 : 560, maxBh * 6 + 180);
   const cx = w / 2;
   const cy = h / 2;
-  const boxW = 132;
-  const boxH = 34;
   const pos = new Map<string, { x: number; y: number }>();
   if (shownEdges.length === 0) {
     // Clean grid layout when there are no edges yet so nothing ever overlaps
-    const cols = 4;
-    const rows = Math.ceil(shown.length / cols);
-    const padX = 110;
-    const padY = 64;
+    const padX = Math.max(110, maxBw / 2 + 28);
+    const padY = Math.max(64, maxBh / 2 + 28);
     const stepX = cols > 1 ? (w - padX * 2) / (cols - 1) : 0;
     const stepY = rows > 1 ? (h - padY * 2) / (rows - 1) : 0;
     shown.forEach((n, i) => {
@@ -63,15 +80,19 @@ export async function renderGraph(selectedSubject = ""): Promise<string> {
     })
     .join("");
 
-  const nodeSvg = shown
-    .map((n) => {
+  const nodeSvg = nodeMeta
+    .map(({ n, lines, bw, bh }) => {
       const p = pos.get(n.item.id)!;
       const fill = n.confidence === "solid" ? "#dcecc8" : n.confidence ? "#f3d2c4" : "var(--card)";
-      const label = n.item.title.length > 18 ? `${n.item.title.slice(0, 17)}…` : n.item.title;
+      const firstY = p.y - (lines.length * lineH) / 2 + fontSize;
+      const tspans = lines
+        .map((line, i) => `<tspan x="${p.x.toFixed(1)}" y="${(firstY + i * lineH).toFixed(1)}">${esc(line)}</tspan>`)
+        .join("");
       return `<a href="/item/${esc(n.item.id)}">
         <g class="graph-node">
-          <rect x="${(p.x - boxW / 2).toFixed(1)}" y="${(p.y - boxH / 2).toFixed(1)}" width="${boxW}" height="${boxH}" fill="${fill}" stroke="var(--ink)" stroke-width="1.4"/>
-          <text x="${p.x.toFixed(1)}" y="${(p.y + 4).toFixed(1)}" font-size="10.5" font-weight="700" fill="var(--ink)" text-anchor="middle">${esc(label)}</text>
+          <title>${esc(n.item.title)}</title>
+          <rect x="${(p.x - bw / 2).toFixed(1)}" y="${(p.y - bh / 2).toFixed(1)}" width="${bw}" height="${bh}" fill="${fill}" stroke="var(--ink)" stroke-width="1.4"/>
+          <text font-size="${fontSize}" font-weight="700" fill="var(--ink)" text-anchor="middle">${tspans}</text>
         </g>
       </a>`;
     })

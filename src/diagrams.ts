@@ -254,6 +254,50 @@ export function renderPlotSvg(source: string): string {
   </figure>`;
 }
 
+export function wrapSvgLines(raw: string, maxChars = 30): string[] {
+  const normalized = raw
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\r/g, "");
+  const out: string[] = [];
+  for (const para of normalized.split("\n")) {
+    const words = para.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    let current = "";
+    for (const word of words) {
+      if (!current) {
+        current = word;
+      } else if (current.length + 1 + word.length <= maxChars) {
+        current += ` ${word}`;
+      } else {
+        out.push(current);
+        current = word;
+      }
+    }
+    if (current) out.push(current);
+  }
+  return out.length ? out : [raw.trim() || ""];
+}
+
+function measureLines(lines: string[], fontSize: number): number {
+  const longest = lines.reduce((max, line) => Math.max(max, line.length), 0);
+  // Monospace advance width is ~0.62 * fontSize; add generous buffer for bold glyphs.
+  return Math.ceil(longest * fontSize * 0.65);
+}
+
+function renderTspans(lines: string[], x: number, firstY: number, lineHeight: number): string {
+  return lines
+    .map((line, i) => `<tspan x="${x.toFixed(1)}" y="${(firstY + i * lineHeight).toFixed(1)}">${esc(line)}</tspan>`)
+    .join("");
+}
+
+function cleanNodeLabel(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^"+|"+$/g, "")
+    .trim();
+}
+
 export function renderMermaidSvg(source: string): string {
   const lines = source
     .split("\n")
@@ -273,14 +317,17 @@ export function renderMermaidSvg(source: string): string {
 
   const ensureNode = (raw: string): string => {
     const clean = raw.trim();
-    const match = clean.match(/^([A-Za-z0-9_.-]+)(?:\s*(?:\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\}|"([^"]+)"))?/);
+    const match = clean.match(/^([A-Za-z0-9_.-]+)(?:\s*(?:\[([^\]]+)\]|\(\(([^)]+)\)\)|\(\[([^\]]+)\]\)|\(([^)]+)\)|\{([^}]+)\}|"([^"]+)"))?/);
     if (!match) {
-      const id = clean.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 24) || "n";
-      if (!nodes.has(id)) nodes.set(id, { id, label: clean.slice(0, 32) });
+      const id = clean.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 48) || "n";
+      const label = cleanNodeLabel(clean);
+      if (!nodes.has(id)) nodes.set(id, { id, label });
       return id;
     }
     const id = match[1];
-    const label = (match[2] ?? match[3] ?? match[4] ?? match[5] ?? id).replace(/^"|"$/g, "").trim();
+    const label = cleanNodeLabel(
+      match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? match[7] ?? id,
+    );
     if (!nodes.has(id)) nodes.set(id, { id, label });
     else if (label !== id) nodes.set(id, { id, label });
     return id;
@@ -292,52 +339,88 @@ export function renderMermaidSvg(source: string): string {
       const from = ensureNode(arrow[1]);
       const to = ensureNode(arrow[3]);
       edges.push({ from, to, label: (arrow[2] ?? "").trim() });
-    } else if (/^[A-Za-z0-9_.-]+\s*[\[(\{]/.test(line)) {
+    } else if (/^[A-Za-z0-9_.-]+\s*[\[(\{"]/.test(line)) {
       ensureNode(line);
     }
   }
 
   const nodeList = [...nodes.values()];
-  if (!nodeList.length) return `<figure class="diagram-box"><div class="diagram-head"><span>// diagram</span></div><pre class="diagram-raw">${esc(source)}</pre></figure>`;
+  if (!nodeList.length) {
+    return `<figure class="diagram-box"><div class="diagram-head"><span>// diagram</span></div><pre class="diagram-raw">${esc(source)}</pre></figure>`;
+  }
 
-  const boxW = 148;
-  const boxH = 44;
-  const gap = 52;
-  const pad = 28;
-  const width = horizontal ? pad * 2 + nodeList.length * boxW + (nodeList.length - 1) * gap : Math.max(380, pad * 2 + boxW + 120);
-  const height = horizontal ? 180 : pad * 2 + nodeList.length * boxH + (nodeList.length - 1) * gap;
+  const fontSize = 11.5;
+  const lineH = 16;
+  const padX = 18;
+  const padY = 14;
+  const maxWrap = horizontal ? 24 : 34;
 
-  const pos = new Map<string, { x: number; y: number }>();
-  nodeList.forEach((node, idx) => {
-    if (horizontal) {
-      pos.set(node.id, { x: pad + idx * (boxW + gap), y: (height - boxH) / 2 });
-    } else {
-      pos.set(node.id, { x: (width - boxW) / 2, y: pad + idx * (boxH + gap) });
-    }
+  const laidOut = nodeList.map((node) => {
+    const wrapped = wrapSvgLines(node.label, maxWrap);
+    const w = Math.max(168, measureLines(wrapped, fontSize) + padX * 2);
+    const h = Math.max(44, wrapped.length * lineH + padY * 2);
+    return { ...node, lines: wrapped, w, h };
   });
+
+  const maxNodeW = Math.max(...laidOut.map((n) => n.w));
+  const maxNodeH = Math.max(...laidOut.map((n) => n.h));
+  const edgeGap = edges.some((e) => e.label) ? 58 : 44;
+  const outerPad = 28;
+
+  const pos = new Map<string, { x: number; y: number; w: number; h: number }>();
+  let width = 0;
+  let height = 0;
+
+  if (horizontal) {
+    let cursorX = outerPad;
+    const totalH = Math.max(140, outerPad * 2 + maxNodeH + 20);
+    for (const node of laidOut) {
+      pos.set(node.id, { x: cursorX, y: (totalH - node.h) / 2, w: node.w, h: node.h });
+      cursorX += node.w + edgeGap;
+    }
+    width = cursorX - edgeGap + outerPad;
+    height = totalH;
+  } else {
+    const totalW = Math.max(380, outerPad * 2 + maxNodeW + 40);
+    let cursorY = outerPad;
+    for (const node of laidOut) {
+      pos.set(node.id, { x: (totalW - node.w) / 2, y: cursorY, w: node.w, h: node.h });
+      cursorY += node.h + edgeGap;
+    }
+    width = totalW;
+    height = cursorY - edgeGap + outerPad;
+  }
 
   const edgeSvgs = edges.map((e) => {
     const a = pos.get(e.from);
     const b = pos.get(e.to);
     if (!a || !b) return "";
-    const x1 = horizontal ? a.x + boxW : a.x + boxW / 2;
-    const y1 = horizontal ? a.y + boxH / 2 : a.y + boxH;
-    const x2 = horizontal ? b.x : b.x + boxW / 2;
-    const y2 = horizontal ? b.y + boxH / 2 : b.y;
+    const x1 = horizontal ? a.x + a.w : a.x + a.w / 2;
+    const y1 = horizontal ? a.y + a.h / 2 : a.y + a.h;
+    const x2 = horizontal ? b.x : b.x + b.w / 2;
+    const y2 = horizontal ? b.y + b.h / 2 : b.y;
     const mx = (x1 + x2) / 2;
     const my = (y1 + y2) / 2;
-    const lbl = e.label ? `<rect x="${mx - 28}" y="${my - 9}" width="56" height="16" fill="var(--card)"/><text x="${mx}" y="${my + 3}" font-size="10" fill="var(--muted)" text-anchor="middle">${esc(e.label)}</text>` : "";
-    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#night-arrow)"/>${lbl}`;
+    let lbl = "";
+    if (e.label) {
+      const eLines = wrapSvgLines(e.label, 22);
+      const lw = Math.max(56, measureLines(eLines, 10) + 14);
+      const lh = eLines.length * 13 + 6;
+      const firstY = my - (eLines.length - 1) * 6.5 + 3.5;
+      lbl = `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - lh / 2).toFixed(1)}" width="${lw}" height="${lh}" fill="var(--card)" stroke="var(--soft)" stroke-width="1"/><text font-size="10" fill="var(--muted)" text-anchor="middle">${renderTspans(eLines, mx, firstY, 13)}</text>`;
+    }
+    return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#night-arrow)"/>${lbl}`;
   });
 
-  const nodeSvgs = nodeList.map((node, idx) => {
+  const nodeSvgs = laidOut.map((node, idx) => {
     const p = pos.get(node.id)!;
     const fill = idx === 0 ? "var(--hot)" : "var(--card)";
-    const text = node.label.length > 18 ? `${node.label.slice(0, 17)}…` : node.label;
+    const textBlockH = node.lines.length * lineH;
+    const firstY = p.y + (p.h - textBlockH) / 2 + fontSize - 0.5;
     return `<g>
-      <rect x="${p.x + 3}" y="${p.y + 3}" width="${boxW}" height="${boxH}" fill="var(--ink)"/>
-      <rect x="${p.x}" y="${p.y}" width="${boxW}" height="${boxH}" fill="${fill}" stroke="var(--ink)" stroke-width="1.5"/>
-      <text x="${p.x + boxW / 2}" y="${p.y + boxH / 2 + 4}" font-size="11.5" font-weight="700" fill="var(--ink)" text-anchor="middle">${esc(text)}</text>
+      <rect x="${(p.x + 3).toFixed(1)}" y="${(p.y + 3).toFixed(1)}" width="${p.w}" height="${p.h}" fill="var(--ink)"/>
+      <rect x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" width="${p.w}" height="${p.h}" fill="${fill}" stroke="var(--ink)" stroke-width="1.5"/>
+      <text font-size="${fontSize}" font-weight="700" fill="var(--ink)" text-anchor="middle">${renderTspans(node.lines, p.x + p.w / 2, firstY, lineH)}</text>
     </g>`;
   });
 
@@ -361,7 +444,7 @@ function renderSequenceSvg(lines: string[]): string {
   const actors: string[] = [];
   const msgs: Array<{ from: string; to: string; text: string }> = [];
   const addActor = (name: string) => {
-    const clean = name.trim();
+    const clean = cleanNodeLabel(name);
     if (clean && !actors.includes(clean)) actors.push(clean);
   };
   for (const line of lines) {
@@ -374,32 +457,61 @@ function renderSequenceSvg(lines: string[]): string {
     if (m) {
       addActor(m[1]);
       addActor(m[2]);
-      msgs.push({ from: m[1].trim(), to: m[2].trim(), text: m[3].trim() });
+      msgs.push({ from: cleanNodeLabel(m[1]), to: cleanNodeLabel(m[2]), text: m[3].trim() });
     }
   }
   if (!actors.length) return `<figure class="diagram-box"><div class="diagram-head"><span>// sequence</span></div></figure>`;
-  const colW = 150;
+
+  const actorFont = 11;
+  const actorLineH = 15;
+  const actorLayouts = actors.map((a) => {
+    const aLines = wrapSvgLines(a, 22);
+    const w = Math.max(120, measureLines(aLines, actorFont) + 28);
+    const h = Math.max(34, aLines.length * actorLineH + 16);
+    return { name: a, lines: aLines, w, h };
+  });
+
+  const actorBoxH = Math.max(...actorLayouts.map((a) => a.h));
+  const maxActorW = Math.max(...actorLayouts.map((a) => a.w));
+  const msgFont = 10.5;
+  const msgLineH = 14;
+  const wrappedMsgs = msgs.map((m) => ({ ...m, lines: wrapSvgLines(m.text, 28) }));
+  const maxMsgW = wrappedMsgs.reduce((max, m) => Math.max(max, measureLines(m.lines, msgFont) + 20), 0);
+
+  const colW = Math.max(160, maxActorW + 32, Math.min(280, maxMsgW));
   const pad = 28;
-  const width = Math.max(360, pad * 2 + actors.length * colW);
-  const height = 84 + msgs.length * 46 + 24;
+  const width = Math.max(380, pad * 2 + actors.length * colW);
   const cx = (name: string) => pad + actors.indexOf(name) * colW + colW / 2;
 
-  const lifelines = actors
+  const rowTop = 18 + actorBoxH + 34;
+  let cursorY = rowTop;
+  const msgYs: number[] = [];
+  for (const m of wrappedMsgs) {
+    const needed = m.lines.length * msgLineH + 26;
+    cursorY += Math.max(46, needed);
+    msgYs.push(cursorY - 12);
+  }
+  const height = cursorY + 24;
+
+  const lifelines = actorLayouts
     .map((a) => {
-      const x = cx(a);
-      return `<rect x="${x - 54}" y="18" width="108" height="32" fill="var(--card)" stroke="var(--ink)" stroke-width="1.5"/>
-        <text x="${x}" y="38" font-size="11" font-weight="700" fill="var(--ink)" text-anchor="middle">${esc(a)}</text>
-        <line x1="${x}" y1="50" x2="${x}" y2="${height - 16}" stroke="var(--muted)" stroke-dasharray="4 4"/>`;
+      const x = cx(a.name);
+      const firstY = 18 + (actorBoxH - a.lines.length * actorLineH) / 2 + actorFont - 0.5;
+      return `<rect x="${(x - a.w / 2).toFixed(1)}" y="18" width="${a.w}" height="${actorBoxH}" fill="var(--card)" stroke="var(--ink)" stroke-width="1.5"/>
+        <text font-size="${actorFont}" font-weight="700" fill="var(--ink)" text-anchor="middle">${renderTspans(a.lines, x, firstY, actorLineH)}</text>
+        <line x1="${x.toFixed(1)}" y1="${18 + actorBoxH}" x2="${x.toFixed(1)}" y2="${height - 16}" stroke="var(--muted)" stroke-dasharray="4 4"/>`;
     })
     .join("");
 
-  const arrows = msgs
+  const arrows = wrappedMsgs
     .map((m, i) => {
-      const y = 84 + i * 46;
+      const y = msgYs[i];
       const x1 = cx(m.from);
       const x2 = cx(m.to);
-      return `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="var(--hot)" stroke-width="1.8" marker-end="url(#night-seq-arrow)"/>
-        <text x="${(x1 + x2) / 2}" y="${y - 6}" font-size="10.5" fill="var(--ink)" text-anchor="middle">${esc(m.text)}</text>`;
+      const mx = (x1 + x2) / 2;
+      const firstY = y - 6 - (m.lines.length - 1) * msgLineH;
+      return `<line x1="${x1.toFixed(1)}" y1="${y}" x2="${x2.toFixed(1)}" y2="${y}" stroke="var(--hot)" stroke-width="1.8" marker-end="url(#night-seq-arrow)"/>
+        <text font-size="${msgFont}" fill="var(--ink)" text-anchor="middle">${renderTspans(m.lines, mx, firstY, msgLineH)}</text>`;
     })
     .join("");
 
